@@ -1168,7 +1168,7 @@ String parshaNameToHebrew(const String& enName) {
   return enName; // fallback: unrecognized name, show as-is rather than blank
 }
 
-bool findTodayQuote(const String& parshaName, int day, String& outHe, String& outEn) {
+bool findTodayQuote(const String& parshaName, int day, String& outHe, String& outEn, String& outRef) {
   ensureLittleFsMounted();
   if (!littleFsReady) return false;
 
@@ -1212,6 +1212,7 @@ bool findTodayQuote(const String& parshaName, int day, String& outHe, String& ou
     if (fields[0] == parshaName && fields[1] == dayStr) {
       outHe = fields[4];
       outEn = fields[5];
+      outRef = fields[6];
       f.close();
       return outHe.length() > 0 || outEn.length() > 0; // honest: row exists but may still be unfilled
     }
@@ -1224,10 +1225,14 @@ bool findTodayQuote(const String& parshaName, int day, String& outHe, String& ou
 // Reuses the exact days-since-epoch mod-7 pattern already established
 // in fetchWeather()'s forecastWeekday[] computation, just shifted by +1
 // to match this screen's 1-7 convention instead of that function's 0-6.
+// MODIFIED 2026-12-21: follows the JEWISH day, in local time. It used to take
+// the weekday straight from UTC, which rolled over at 4pm in California
+// rather than at sunset. sunsetEpoch is always the sunset that ENDS the
+// current Jewish day, so its local date gives the right weekday.
 int computeTodayDayOfWeek(time_t nowUTC) {
-  long daysSinceEpoch = nowUTC / 86400L;
-  int weekday0to6 = (int)(((daysSinceEpoch % 7) + 7 + 4) % 7); // 1970-01-01 was Thursday(4), Sunday=0
-  return weekday0to6 + 1; // 1=Sunday .. 7=Saturday
+  time_t dayEnd = (haveData && nowUTC <= sunsetEpoch) ? sunsetEpoch : nowUTC;
+  long localDays = (long)((dayEnd + localUtcOffsetSec) / 86400L);
+  return (int)((localDays + 4) % 7) + 1; // 1970-01-01 was a Thursday; 1=Sunday .. 7=Shabbat
 }
 
 // ---- Battery (rewritten 2026-12-21) ----
@@ -2780,152 +2785,223 @@ void drawCalendarInfo(time_t nowUTC) {
 // ============================================================
 // Screen 5 (case 4) — Torah Quotes
 // REPLACES the honest stub (drawTorahQuotesStub). Real implementation:
-//   - header shows this week's parasha name, bilingual (Hebrew name
-//     fetched via fetchNextHoliday()'s new parashat-category capture;
-//     English name is whatever bare string Hebcal itself returned,
-//     stripped of "Parashat " -- no separate name-translation table)
-//   - body shows today's single aliyah quote (looked up from the
-//     LittleFS-cached CSV via findTodayQuote(), keyed on
-//     torahParashaName + today's 1-7 day-of-week)
-//   - auto-shrinking word-wrap: tries each font size from largest to
-//     smallest until the wrapped text fits the available vertical
-//     band, so quotes of very different lengths all render legibly
-//     without any manual per-quote tuning
-//   - day-of-week indicator in the bottom-right corner, bilingual
-//   - honest empty state if no quote is found for today's
-//     parasha+day combination (e.g. not yet filled in)
+//   - header: this week's parasha
+//   - body: today's quote, in the largest font that fits
+//   - footer: the verse it comes from
+// REWRITTEN 2026-12-21: more font sizes, real maqaf / period / ellipsis
+// glyphs, balanced line breaks, and the verse reference. The old day-of-week
+// label was drawn at y=210 on a 200px screen, so it had never been visible.
 // ============================================================
-struct FontLadderEntry { const uint8_t* font; int lineHeight; };
-// Hebrew ladder: largest to smallest, from the confirmed available set
-// in shaon_fonts.h. English ladder uses the stock U8g2 fonts already
-// linked into this build.
-static const FontLadderEntry HEBREW_FONT_LADDER[] = {
-  { frankruhl_hebrew_18, 20 },
-  { frankruhl_hebrew_12v2, 15 },
-  { frankruhl_hebrew_11, 14 },
-  { frankruhl_hebrew_10, 13 },
+struct QuoteFont {
+  const uint8_t* font;
+  int above;        // tallest letter above the baseline
+  int lineHeight;
 };
-static const FontLadderEntry ENGLISH_FONT_LADDER[] = {
-  { u8g2_font_helvB12_tf, 16 },
-  { u8g2_font_5x7_tf, 10 },
+// Largest to smallest. The shaon_quote_* fonts are in shaon_fonts.h.
+static const QuoteFont HEBREW_QUOTE_FONTS[] = {
+  { shaon_quote_58, 46, 55 },
+  { shaon_quote_50, 40, 48 },
+  { shaon_quote_43, 34, 41 },
+  { shaon_quote_38, 30, 36 },
+  { shaon_quote_34, 27, 33 },
+  { shaon_quote_30, 24, 29 },
+  { shaon_quote_27, 22, 27 },
+  { shaon_quote_24, 19, 24 },
+  { shaon_quote_22, 18, 22 },
+  { shaon_quote_20, 16, 20 },
+  { shaon_quote_18, 14, 18 },
+  { shaon_quote_16, 13, 16 },
 };
+static const QuoteFont ENGLISH_QUOTE_FONTS[] = {
+  { u8g2_font_helvB24_tf, 25, 33 },
+  { u8g2_font_helvB18_tf, 19, 25 },
+  { u8g2_font_helvB18_tf, 19, 23 },   // same size, tighter, for the longest quotes
+  { u8g2_font_helvB14_tf, 14, 20 },
+  { u8g2_font_helvB12_tf, 12, 17 },
+  { u8g2_font_helvB10_tf, 11, 14 },
+  { u8g2_font_helvB08_tf,  8, 11 },
+};
+#define QUOTE_FONT_COUNT(a) ((int)(sizeof(a) / sizeof((a)[0])))
 
-// Word-wrap a string at word boundaries to fit within maxWidth pixels
-// at the currently-set font. Returns the wrapped lines.
-static std::vector<String> wrapTextToWidth(const String& text, int maxWidth) {
-  std::vector<String> lines;
-  int start = 0;
-  int len = text.length();
-  while (start < len) {
-    int lastGoodBreak = -1;
-    int end = start;
-    // Find the furthest word-boundary break that still fits.
-    for (int i = start; i <= len; i++) {
-      if (i == len || text[i] == ' ') {
-        String candidate = text.substring(start, i);
-        int w = u8g2Fonts.getUTF8Width(candidate.c_str());
-        if (w <= maxWidth) {
-          lastGoodBreak = i;
-          end = i;
-        } else {
-          break;
-        }
-        if (i == len) break;
-      }
-    }
-    if (lastGoodBreak == -1) {
-      // Single word wider than maxWidth -- take it anyway rather than
-      // looping forever; this is a rare edge case for curated content.
-      int nextSpace = text.indexOf(' ', start);
-      end = (nextSpace == -1) ? len : nextSpace;
-    }
-    lines.push_back(text.substring(start, end));
-    start = end + 1; // skip the space
-    while (start < len && text[start] == ' ') start++;
+// Vowel points and cantillation can't be drawn by u8g2 (see README), so take
+// them out rather than rely on missing glyphs. Keeps letters and maqaf.
+String stripHebrewMarks(String in) {
+  in.replace("\u00A0", " ");    // no-break and thin spaces around a paseq
+  in.replace("\u2009", " ");
+  in.replace("\u200A", " ");
+  String out;
+  for (int i = 0; i < (int)in.length(); i++) {
+    uint8_t c = in[i], n = (i + 1 < (int)in.length()) ? in[i + 1] : 0;
+    bool mark = (c == 0xD6 && n >= 0x91 && n != 0xBE)       // U+0591..05BF, not maqaf
+             || (c == 0xD7 && n >= 0x80 && n <= 0x87);      // U+05C0..05C7
+    if (mark) { i++; continue; }
+    if (c == ' ' && (out.length() == 0 || out[out.length() - 1] == ' ')) continue;
+    out += (char)c;
   }
-  return lines;
+  return out;
+}
+
+// The stock English fonts stop at Latin-1, so typographic punctuation would
+// silently vanish.
+String plainPunctuation(String s) {
+  s.replace("…", "...");
+  s.replace("—", " - ");
+  s.replace("–", "-");
+  s.replace("’", "'");
+  s.replace("‘", "'");
+  s.replace("“", "\"");
+  s.replace("”", "\"");
+  return s;
+}
+
+// Wrap at spaces and, if breakJoined, also after a maqaf or hyphen (which
+// stays at the end of its line). Returns false if some single piece is wider
+// than maxWidth on its own.
+bool wrapQuote(const String& text, int maxWidth, bool breakJoined, std::vector<String>& lines) {
+  lines.clear();
+  bool fits = true;
+  String line;
+  bool joinTight = true;     // previous piece ended in a maqaf: no space
+  int start = 0, len = text.length();
+  while (start < len) {
+    int end = start;
+    bool maqaf = false;
+    while (end < len && text[end] != ' ') {
+      int joiner = 0;
+      if ((uint8_t)text[end] == 0xD6 && end + 1 < len && (uint8_t)text[end + 1] == 0xBE) joiner = 2;
+      else if (text[end] == '-' && end > start) joiner = 1;
+      if (joiner && breakJoined) {
+        end += joiner;
+        maqaf = true;
+        break;
+      }
+      end++;
+    }
+    String piece = text.substring(start, end);
+    if (piece.length() > 0) {
+      String candidate = line + (joinTight ? "" : " ") + piece;
+      if (line.length() > 0 && u8g2Fonts.getUTF8Width(candidate.c_str()) > maxWidth) {
+        lines.push_back(line);
+        candidate = piece;
+      }
+      line = candidate;
+      if (u8g2Fonts.getUTF8Width(line.c_str()) > maxWidth) fits = false;
+      joinTight = maqaf;
+    }
+    start = maqaf ? end : end + 1;
+    if (maqaf && start < len && text[start] == ' ') { start++; joinTight = false; }
+  }
+  if (line.length() > 0) lines.push_back(line);
+  return fits;
+}
+
+// "Exodus 1:12" -> "שמות א׳ י״ב". Falls back to the input if it isn't in
+// that shape.
+String referenceToHebrew(const String& ref) {
+  static const char* EN[] = {"Genesis", "Exodus", "Leviticus", "Numbers", "Deuteronomy"};
+  static const char* HE[] = {"בראשית", "שמות", "ויקרא", "במדבר", "דברים"};
+  static const char* UNITS[] = {"", "א", "ב", "ג", "ד", "ה", "ו", "ז", "ח", "ט"};
+  static const char* TENS[]  = {"", "י", "כ", "ל", "מ", "נ", "ס", "ע", "פ", "צ"};
+  int space = ref.indexOf(' '), colon = ref.indexOf(':');
+  if (space < 0 || colon < space) return ref;
+  String out;
+  for (int i = 0; i < 5; i++) if (ref.substring(0, space) == EN[i]) out = HE[i];
+  if (out.length() == 0) return ref;
+  int nums[2] = { (int)ref.substring(space + 1, colon).toInt(), (int)ref.substring(colon + 1).toInt() };
+  for (int n : nums) {
+    if (n < 1 || n > 99) return ref;
+    out += " ";
+    if (n == 15) out += "ט״ו";
+    else if (n == 16) out += "ט״ז";
+    else if (n % 10 == 0) out += String(TENS[n / 10]) + "׳";
+    else if (n < 10) out += String(UNITS[n]) + "׳";
+    else out += String(TENS[n / 10]) + "״" + UNITS[n % 10];
+  }
+  return out;
 }
 
 void drawTorahQuotes(time_t nowUTC) {
+  const int MAX_W = 188;
   display.fillScreen(GxEPD_WHITE);
 
-  // Header: this week's parasha name, bilingual.
+  // Header: parasha name, stepping down a size for the long ones.
+  String title = languageEnglish ? String("TORAH QUOTES") : String("דברי תורה");
   if (haveTorahParasha) {
-    if (languageEnglish) {
-      u8g2Fonts.setFont(u8g2_font_helvB12_tf);
-      String upper = String(torahParashaName);
-      upper.toUpperCase();
-      printPlainCentered(upper.c_str(), 100, 26);
-    } else {
-      // BUG FIX 2026-07-13: previously showed the bare ENGLISH parasha
-      // name here (torahParashaName IS the CSV lookup key, e.g.
-      // "Devarim" -- it was never meant to double as a Hebrew display
-      // string), meaning the Hebrew-mode Torah Quotes page had an
-      // English word sitting in its header, breaking the intended
-      // all-Hebrew page. Now uses parshaNameToHebrew() to look up the
-      // real Hebrew name (e.g. "דְּבָרִים") from the same 61-entry
-      // table used for the Calendar Info candle-lighting occasion line.
-      u8g2Fonts.setFont(frankruhl_hebrew_18);
-      String heName = parshaNameToHebrew(String(torahParashaName));
-      printHebrewCentered(heName.c_str(), 100, 26); // goes through the same RTL reversal as every other Hebrew string in this file
-    }
-  } else {
-    printBilingualCentered("דברי תורה", "TORAH QUOTES", 100, 26, frankruhl_hebrew_18, u8g2_font_helvB12_tf);
+    title = languageEnglish ? String(torahParashaName)
+                            : stripHebrewMarks(parshaNameToHebrew(String(torahParashaName)));
+    if (languageEnglish) title.toUpperCase();
   }
-  display.drawLine(8, 36, 192, 36, GxEPD_BLACK);
+  const uint8_t* titleFonts[3] = { shaon_quote_30, shaon_quote_24, shaon_quote_18 };
+  if (languageEnglish) {
+    titleFonts[0] = u8g2_font_helvB14_tf;
+    titleFonts[1] = u8g2_font_helvB12_tf;
+    titleFonts[2] = u8g2_font_helvB10_tf;
+  }
+  for (int i = 0; i < 3; i++) {
+    u8g2Fonts.setFont(titleFonts[i]);
+    if (u8g2Fonts.getUTF8Width(title.c_str()) <= MAX_W) break;
+  }
+  printHebrewCentered(title.c_str(), 100, languageEnglish ? 25 : 27);  // reverses only in Hebrew mode
+  display.drawLine(8, 35, 192, 35, GxEPD_BLACK);
 
-  int todayDay = computeTodayDayOfWeek(nowUTC);
-  String quoteHe, quoteEn;
+  String quoteHe, quoteEn, ref;
   bool found = haveTorahParasha &&
-               findTodayQuote(String(torahParashaName), todayDay, quoteHe, quoteEn);
-
-  if (!found) {
+               findTodayQuote(String(torahParashaName), computeTodayDayOfWeek(nowUTC), quoteHe, quoteEn, ref);
+  String text = languageEnglish ? plainPunctuation(quoteEn) : stripHebrewMarks(quoteHe);
+  text.trim();
+  if (!found || text.length() == 0) {
     printBilingualCentered("טרם נטען ציטוט ליום זה", "No quote loaded for today yet", 100, 110,
-                            frankruhl_hebrew_12, u8g2_font_5x7_tf);
-  } else {
-    const String& quoteText = languageEnglish ? quoteEn : quoteHe;
-    const FontLadderEntry* ladder = languageEnglish ? ENGLISH_FONT_LADDER : HEBREW_FONT_LADDER;
-    int ladderSize = languageEnglish
-      ? sizeof(ENGLISH_FONT_LADDER)/sizeof(ENGLISH_FONT_LADDER[0])
-      : sizeof(HEBREW_FONT_LADDER)/sizeof(HEBREW_FONT_LADDER[0]);
+                            shaon_quote_18, u8g2_font_6x12_tf);
+    return;
+  }
 
-    const int bodyTop = 44, bodyBottom = 192, maxTextWidth = 172; // 8px margin each side of 200px screen minus corner brackets
-    std::vector<String> bestLines;
-    int bestLineHeight = ladder[ladderSize-1].lineHeight;
-
-    for (int fi = 0; fi < ladderSize; fi++) {
-      u8g2Fonts.setFont(ladder[fi].font);
-      // For Hebrew, wrap the LOGICAL (non-reversed) string -- reversal
-      // happens per-line at draw time via printHebrewCentered, matching
-      // every other Hebrew-rendering path in this file.
-      std::vector<String> lines = wrapTextToWidth(quoteText, maxTextWidth);
-      int totalHeight = lines.size() * ladder[fi].lineHeight;
-      if (totalHeight <= (bodyBottom - bodyTop) || fi == ladderSize - 1) {
-        bestLines = lines;
-        bestLineHeight = ladder[fi].lineHeight;
-        break;
-      }
-    }
-
-    int totalHeight = bestLines.size() * bestLineHeight;
-    int y = bodyTop + ((bodyBottom - bodyTop) - totalHeight) / 2 + bestLineHeight;
-    for (auto& line : bestLines) {
-      if (languageEnglish) {
-        printPlainCentered(line.c_str(), 100, y);
-      } else {
-        printHebrewCentered(line.c_str(), 100, y);
-      }
-      y += bestLineHeight;
+  // Footer: where the quote is from.
+  int bodyBottom = 196;
+  if (ref.length() > 0) {
+    bodyBottom = 177;
+    display.drawLine(8, 179, 192, 179, GxEPD_BLACK);
+    u8g2Fonts.setFont(languageEnglish ? u8g2_font_helvB10_tf : shaon_quote_18);
+    String shown = languageEnglish ? ref : referenceToHebrew(ref);
+    // An unrecognised reference stays in English even in Hebrew mode.
+    if (!languageEnglish && shown == ref) {
+      u8g2Fonts.setFont(u8g2_font_helvB10_tf);
+      printPlainCentered(shown.c_str(), 100, 194);
+    } else {
+      printHebrewCentered(shown.c_str(), 100, 195);
     }
   }
 
-  // Day-of-week indicator, bottom-right corner, bilingual.
-  display.drawLine(8, 196, 192, 196, GxEPD_BLACK);
-  static const char* HEBREW_DAY_LABEL[8] = {"", "יום א׳","יום ב׳","יום ג׳","יום ד׳","יום ה׳","יום ו׳","שבת"};
-  static const char* ENGLISH_DAY_LABEL[8] = {"", "Day 1","Day 2","Day 3","Day 4","Day 5","Day 6","Day 7"};
-  if (todayDay >= 1 && todayDay <= 7) {
-    printBilingualRight(HEBREW_DAY_LABEL[todayDay], ENGLISH_DAY_LABEL[todayDay], 188, 210,
-                         frankruhl_hebrew_12, u8g2_font_5x7_tf);
+  // Body: the largest font whose wrapped text fits.
+  const int bodyTop = 39;
+  const QuoteFont* fonts = languageEnglish ? ENGLISH_QUOTE_FONTS : HEBREW_QUOTE_FONTS;
+  int fontCount = languageEnglish ? QUOTE_FONT_COUNT(ENGLISH_QUOTE_FONTS) : QUOTE_FONT_COUNT(HEBREW_QUOTE_FONTS);
+  std::vector<String> lines;
+  // At each size, keep joined words (אל־תירא) whole if possible.
+  int fi = 0;
+  bool breakJoined = false, fits = false;
+  for (; fi < fontCount; fi++) {
+    u8g2Fonts.setFont(fonts[fi].font);
+    for (int pass = 0; pass < 2 && !fits; pass++) {
+      breakJoined = (pass == 1);
+      fits = wrapQuote(text, MAX_W, breakJoined, lines) &&
+             (int)lines.size() * fonts[fi].lineHeight <= bodyBottom - bodyTop;
+    }
+    if (fits) break;
+  }
+  if (!fits) fi = fontCount - 1;   // nothing fits: smallest, clipped
+
+  // Same number of lines, but as even as possible: no lone word at the end.
+  std::vector<String> tighter;
+  for (int w = MAX_W - 4; w > 40; w -= 4) {
+    if (!wrapQuote(text, w, breakJoined, tighter) || tighter.size() != lines.size()) break;
+    lines = tighter;
+  }
+
+  const QuoteFont& qf = fonts[fi];
+  int y = bodyTop + (bodyBottom - bodyTop - (int)lines.size() * qf.lineHeight) / 2 + qf.above;
+  for (const String& line : lines) {
+    printHebrewCentered(line.c_str(), 100, y);
+    y += qf.lineHeight;
   }
 }
 
