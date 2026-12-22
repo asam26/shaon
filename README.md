@@ -45,6 +45,14 @@ entirely — the pages are static and e-paper holds its last frame at zero
 power, so there is nothing to redraw. The clock does not update until you
 dismiss it. There is no idle timeout.
 
+### Power off
+
+Hold **top-left for 4 seconds**, or use Settings → *Power Off*. The watch shows
+a sleeping moon and stops updating. Hold **any button for 2 seconds** to turn
+it back on: a waking sun appears while it resyncs the clock and refetches the day's data. "Off" is
+deep sleep without the minute timer, since the board has no power switch, so
+the battery still drains very slowly.
+
 ---
 
 ## Buttons
@@ -56,7 +64,7 @@ this is the current one.
 
 | | tap | hold |
 |---|---|---|
-| top-left | refresh | — |
+| top-left | refresh | 4s → power off |
 | top-right | toggle Hebrew/English | 4s → shiviti |
 | bottom-left | previous screen | — |
 | bottom-right | next screen | — |
@@ -196,6 +204,20 @@ Regenerating any of those three needs the matching TTF version.
 
 ---
 
+## License
+
+Copyright © 2026 Andrew Samuels.
+
+Shaon is free software: you can redistribute it and/or modify it under the
+terms of the [GNU General Public License v3.0](LICENSE). It comes with no
+warranty.
+
+This covers the firmware, the artwork in `include/shaon_faces.h`, and the
+English translations in `data/torah_quotes.csv`, which are by Andrew Samuels.
+The fonts and libraries below keep their own licenses.
+
+---
+
 ## Attribution
 
 Hebrew fonts in `include/shaon_fonts.h` are generated from **Frank Ruhl
@@ -205,3 +227,13 @@ Libre**, © 2015 The Frank Ruhl Libre Project Authors, licensed under the
 Paleo-Hebrew glyphs in `include/shaon_paleo.h` are generated from **Noto
 Sans Phoenician** 2.000, © 2017 Google Inc., licensed under the SIL Open
 Font License 1.1.
+
+Several of the Hebrew verses in `data/torah_quotes.csv` were taken from
+*Miqra according to the Masorah*, via [Sefaria](https://www.sefaria.org/).
+
+Libraries: [GxEPD2](https://github.com/ZinggJM/GxEPD2) (GPL-3.0),
+[Adafruit GFX](https://github.com/adafruit/Adafruit-GFX-Library) (BSD),
+[U8g2 for Adafruit GFX](https://github.com/olikraus/U8g2_for_Adafruit_GFX)
+(BSD-2-Clause), [ArduinoJson](https://github.com/bblanchon/ArduinoJson) (MIT)
+and the [Arduino core for ESP32](https://github.com/espressif/arduino-esp32)
+(LGPL-2.1).
