@@ -343,7 +343,7 @@ bool isDaytime = true;
 
 // ---- Persistent wake log ----
 #define LOG_FILE_PATH "/shaon_wake_log.txt"
-#define LOG_MAX_BYTES (200 * 1024)
+#define LOG_MAX_BYTES (600 * 1024)
 bool littleFsReady = false;
 
 void ensureLittleFsMounted() {
@@ -3404,7 +3404,16 @@ void setup(){
     else if (waitForButtonsUp()) break;
   }
 
-  {
+  // Log every wake where something happened, and otherwise one in fifteen: a
+  // line for every minute would fill the log in well under a day.
+  static RTC_DATA_ATTR int quietWakes = 0;
+  static RTC_DATA_ATTR bool lastLoggedUsb = false;
+  bool eventful = wake != ESP_SLEEP_WAKEUP_TIMER || btnHead > 0 || battUsb != lastLoggedUsb ||
+                  logRollover != "n/a" || logWeather != "n/a" || logClockFix != "n/a" ||
+                  logRetry.startsWith("attempted") || !clockIsSynced();
+  if (eventful || ++quietWakes >= 15) {
+    quietWakes = 0;
+    lastLoggedUsb = battUsb;
     time_t nowUTC; time(&nowUTC);
     const char* wakeReason = powerOn ? "powerOn" : freshBoot ? "freshBoot" : (wake == ESP_SLEEP_WAKEUP_EXT1 ? "button" : "timer");
     String line = String(nowUTC) + "\t" + wakeReason +

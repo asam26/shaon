@@ -113,7 +113,8 @@ use the on-device log below.
 
 ## Debug log
 
-Every wake appends a tab-separated record to LittleFS. Retrieve it with
+Every wake where something happened, plus one quiet wake in fifteen, appends
+a tab-separated record to LittleFS. Retrieve it with
 Settings → *Serve Debug Log* (hold), then join the `Shaon-Setup` access
 point and open `192.168.4.1/log`.
 
