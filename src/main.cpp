@@ -7,12 +7,13 @@
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 #include <esp_sleep.h>
+#include <esp_sntp.h>
+#include <sys/time.h>
 #include <time.h>
 #include <vector>
 #include <math.h>
 #include <Preferences.h>
 #include <LittleFS.h>
-#include <esp_partition.h>
 #include "shaon_fonts.h"
 #include "shaon_paleo.h"
 
@@ -23,7 +24,8 @@ Preferences prefs;
 // from Preferences (NVS) on fresh boot, with these hardcoded values
 // used only as the very first fallback default before any setup has
 // been done via the WiFi/Location Setup captive portal (see
-// startProvisioning()).
+// startProvisioning()). The WiFi defaults are deliberately EMPTY: this
+// repo is public, so real credentials must only ever live in NVS.
 //
 // BUG FIX 2026-07-13: these five variables were previously PLAIN
 // globals (not RTC_DATA_ATTR). On the ESP32, only RTC_DATA_ATTR
@@ -33,8 +35,8 @@ Preferences prefs;
 // re-read into these variables inside the `if (freshBoot)` block in
 // setup(), every ordinary TIMER wake (the vast majority of wakes, once
 // per minute) was silently resetting all five of these back to their
-// hardcoded defaults ("NETGEAR75", "blackpotato833", empty zip, Palo
-// Alto lat/lon) immediately after the fresh-boot wake that actually
+// hardcoded defaults (WiFi network, empty zip, Palo Alto
+// lat/lon) immediately after the fresh-boot wake that actually
 // loaded the real configured values. This explains two real, confirmed
 // symptoms: (1) the Settings screen showing zip "not set" even though a
 // real zip (94301) was confirmed working in that session's fresh-boot
@@ -54,8 +56,8 @@ Preferences prefs;
 // Buffer sizes: 33 bytes for SSID (max 32 chars + null terminator, per
 // the 802.11 SSID length limit), 64 for password (max WPA2 passphrase is
 // 63 chars + null), 8 for a 5-digit US zip + null with a little slack.
-RTC_DATA_ATTR char wifiSsid[33] = "NETGEAR75";
-RTC_DATA_ATTR char wifiPassword[64] = "blackpotato833";
+RTC_DATA_ATTR char wifiSsid[33] = "";
+RTC_DATA_ATTR char wifiPassword[64] = "";
 RTC_DATA_ATTR char zipCode[8] = "";   // empty = not yet configured, falls back to GEONAMEID
 RTC_DATA_ATTR float currentLatitude = 37.44;
 RTC_DATA_ATTR float currentLongitude = -122.14;
@@ -106,7 +108,6 @@ RTC_DATA_ATTR long localUtcOffsetSec = -7 * 3600;
 #define MIN_PLAUSIBLE_EPOCH 1767225600L   // 2026-01-01T00:00:00Z
 static bool clockIsSynced() { time_t t; time(&t); return t >= MIN_PLAUSIBLE_EPOCH; }
 
-#define WAKE_INTERVAL_SECONDS 60
 // ---- Button pins and roles (REMAPPED 2026-08-16) ----
 // Physical corner positions, per the original hardware layout:
 //   MENU_BTN_PIN (7) = bottom-left
@@ -158,7 +159,7 @@ static bool clockIsSynced() { time_t t; time(&t); return t >= MIN_PLAUSIBLE_EPOC
 // long: top-right is also the language toggle, so entering the shiviti has to
 // be unmistakably intentional and impossible to hit by accident.
 //
-// Both are polled with pollHold(), which returns as soon as the button is
+// Both are measured by pressWasHold(), which returns as soon as the button is
 // released. That matters: a release before the threshold counts as a TAP, so
 // there is no dead zone where a hesitant 1.5s press does nothing at all.
 #define SETTINGS_HOLD_MS 600
@@ -166,8 +167,135 @@ static bool clockIsSynced() { time_t t; time(&t); return t >= MIN_PLAUSIBLE_EPOC
 
 #define BTN_PIN_MASK ((1ULL<<MENU_BTN_PIN)|(1ULL<<BACK_BTN_PIN)|(1ULL<<UP_BTN_PIN)|(1ULL<<DOWN_BTN_PIN))
 
-// ---- DEBUG: force provisioning on fresh boot (TEST COMPLETE, DISABLED) ----
-#define DEBUG_FORCE_PROVISION_ON_BOOT false
+// ---- Button capture (2026-12-21) ----
+// Buttons used to be read exactly once per wake, from the EXT1 wake status.
+// Any press that landed while the watch was already awake -- drawing, or on
+// WiFi -- was lost unless it was still held down when the watch slept again.
+// Now every press is latched by a pin interrupt for as long as the watch is
+// awake, and setup() does not sleep until the queue is empty.
+//
+// Debounce: a falling edge only counts as a new press if the pin has been
+// quiet for BTN_DEBOUNCE_MS. A fall sooner than that is contact bounce, so
+// the press it belongs to is simply marked as still held.
+#define BTN_DEBOUNCE_MS 40
+#define BTN_QUEUE_SIZE 16
+#define BTN_RELEASE_TIMEOUT_MS 5000
+static const uint8_t BTN_PINS[4] = {MENU_BTN_PIN, BACK_BTN_PIN, UP_BTN_PIN, DOWN_BTN_PIN};
+
+struct ButtonPress {
+  volatile uint8_t  pin;
+  volatile uint32_t pressMs;
+  volatile uint32_t releaseMs;
+  volatile bool     released;
+};
+static ButtonPress btnQueue[BTN_QUEUE_SIZE];
+static volatile uint32_t btnHead = 0;          // next slot to write
+static volatile uint32_t btnTail = 0;          // next slot to read
+static volatile uint32_t btnLastEdgeMs[4];
+static volatile int      btnOpenSlot[4] = {-1, -1, -1, -1};  // latest press per button
+
+// Buttons still held when we gave up waiting for their release. Left out of
+// the wake mask so a jammed button can't wake the watch in a tight loop.
+RTC_DATA_ATTR uint64_t stuckButtonMask = 0;
+
+static void IRAM_ATTR pushButtonPress(int b, uint32_t pressMs) {
+  if (btnHead - btnTail >= BTN_QUEUE_SIZE) return;
+  int slot = btnHead % BTN_QUEUE_SIZE;
+  btnQueue[slot].pin = BTN_PINS[b];
+  btnQueue[slot].pressMs = pressMs;
+  btnQueue[slot].releaseMs = 0;
+  btnQueue[slot].released = false;
+  btnOpenSlot[b] = slot;
+  btnHead = btnHead + 1;
+}
+
+static void IRAM_ATTR onButtonEdge(void* arg) {
+  int b = (int)(intptr_t)arg;
+  uint32_t nowMs = millis();
+  uint32_t quietMs = nowMs - btnLastEdgeMs[b];
+  btnLastEdgeMs[b] = nowMs;
+  int slot = btnOpenSlot[b];
+  if (digitalRead(BTN_PINS[b]) == LOW) {
+    if (quietMs >= BTN_DEBOUNCE_MS) {
+      btnOpenSlot[b] = -1;
+      pushButtonPress(b, nowMs);
+    } else if (slot >= 0) {
+      btnQueue[slot].released = false;
+    }
+  } else if (slot >= 0) {
+    btnQueue[slot].releaseMs = nowMs;
+    btnQueue[slot].released = true;
+  }
+}
+
+// Call as early as possible after wake. wakeStatus is the EXT1 wake mask (0
+// for a timer wake or fresh boot).
+void beginButtonCapture(uint64_t wakeStatus, bool freshBoot) {
+  uint32_t nowMs = millis();
+  for (int b = 0; b < 4; b++) {
+    uint64_t bit = 1ULL << BTN_PINS[b];
+    pinMode(BTN_PINS[b], INPUT_PULLUP);
+    bool down = digitalRead(BTN_PINS[b]) == LOW;
+    if (!down) stuckButtonMask &= ~bit;
+    // Count the pin as already quiet, or a press in the first few ms would be
+    // taken for bounce. The exception is a wake press that was just released.
+    btnLastEdgeMs[b] = ((wakeStatus & bit) && !down) ? nowMs : nowMs - BTN_DEBOUNCE_MS;
+    // A button can also go down in the moment between a timer wake and here.
+    // On a fresh boot, a low pin is just the tail of the reset combo.
+    bool pressed = (wakeStatus & bit) || (down && !freshBoot && !(stuckButtonMask & bit));
+    if (pressed) {
+      pushButtonPress(b, 0);   // pressed before millis() started counting
+      if (!down) {
+        btnQueue[btnOpenSlot[b]].releaseMs = nowMs;
+        btnQueue[btnOpenSlot[b]].released = true;
+      }
+    }
+    attachInterruptArg(digitalPinToInterrupt(BTN_PINS[b]), onButtonEdge, (void*)(intptr_t)b, CHANGE);
+    // Let go in the instant before the interrupt was armed?
+    if (pressed && down && digitalRead(BTN_PINS[b]) == HIGH) onButtonEdge((void*)(intptr_t)b);
+  }
+}
+
+bool buttonPending() { return btnHead != btnTail; }
+void discardButtonPresses() { btnTail = btnHead; }
+
+// True if this press lasted at least thresholdMs. Returns early on release,
+// so a tap is never delayed, and works for presses that began (or even
+// ended) while the screen was still drawing.
+bool pressWasHold(const ButtonPress& p, uint32_t thresholdMs) {
+  while (true) {
+    uint32_t nowMs = millis();
+    if (p.released) {
+      uint32_t releaseMs = p.releaseMs;
+      if (releaseMs - p.pressMs >= thresholdMs) return true;
+      if (nowMs - releaseMs >= BTN_DEBOUNCE_MS) return false;
+    } else if (nowMs - p.pressMs >= thresholdMs) {
+      return true;
+    }
+    delay(5);
+  }
+}
+
+// Sleep wakes on any button being LOW, so sleeping with one still held would
+// wake straight back up and read the same press as a second tap. Returns
+// false as soon as a new press arrives; true when it is safe to sleep.
+bool waitForButtonsUp() {
+  uint32_t start = millis();
+  while (true) {
+    if (buttonPending()) return false;
+    uint64_t held = 0;
+    for (int b = 0; b < 4; b++) {
+      if (digitalRead(BTN_PINS[b]) == LOW) held |= 1ULL << BTN_PINS[b];
+    }
+    held &= ~stuckButtonMask;
+    if (!held) return true;
+    if (millis() - start >= BTN_RELEASE_TIMEOUT_MS) {
+      stuckButtonMask |= held;
+      return true;
+    }
+    delay(10);
+  }
+}
 
 // ---- WiFi / Location setup (captive portal) ----
 #define SETUP_AP_SSID "Shaon-Setup"
@@ -328,10 +456,13 @@ RTC_DATA_ATTR int  settingsCursor = 0;        // 0=language, 1=temp unit, 2=GRA/
 #define USB_DET_PIN 21   // official Watchy v3 pin for USB-plugged-in detection
 #define SYNC_STALE_SECONDS (25 * 3600)     // 25h without a sync => stale
 
-RTC_DATA_ATTR time_t lastUsbConnectedEpoch = 0;   // last wake where USB was present
-RTC_DATA_ATTR bool   wasUsbConnected = false;     // USB state as of the previous wake
-RTC_DATA_ATTR bool   haveUsbBaseline = false;     // true once we've seen a real unplug transition
-#define ASSUMED_BATTERY_LIFE_SECONDS (60L * 60 * 24 * 3)  // 3 days, WiFi-fetching usage
+// Running battery estimate, 0-100; negative = nothing known yet.
+RTC_DATA_ATTR float  battEstimate = -1;
+RTC_DATA_ATTR time_t battEstimateEpoch = 0;
+RTC_DATA_ATTR bool   battSawCharging = false;   // charger pin has gone LOW since USB was plugged in
+int  battPinMv = 0;      // latest raw readings, kept for the wake log
+int  battChrgRaw = -1;
+bool battUsb = false;
 
 bool isDaytime = true;
 
@@ -613,17 +744,66 @@ String epochToWallClockTime(time_t trueUtcEpoch) {
 }
 
 // ---- WiFi ----
-bool wifiConnect() {
+// abortOnButton: background fetches give up as soon as a button is pressed,
+// so the press is answered instead of waiting out a 15-second timeout.
+bool wifiConnect(bool abortOnButton = false) {
+  if (wifiSsid[0] == '\0') return false;   // not set up yet
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
   WiFi.disconnect(true);
   delay(300);
   WiFi.setSleep(false);
   WiFi.begin(wifiSsid, wifiPassword);
-  int a=0; while (WiFi.status()!=WL_CONNECTED && a<60){delay(250);a++;}
+  int a=0;
+  while (WiFi.status()!=WL_CONNECTED && a<60 && !(abortOnButton && buttonPending())) {delay(250);a++;}
   return WiFi.status()==WL_CONNECTED;
 }
 void wifiOff(){ WiFi.disconnect(true); WiFi.mode(WIFI_OFF); }
+
+// ---- NTP (2026-12-21) ----
+// Between syncs the clock runs on the ESP32's internal oscillator, which
+// drifts. It used to be corrected only on a fresh boot or after a failed
+// fetch, so a healthy watch could go weeks without a sync, and every
+// halachic time drifted with it. Now it is re-synced at each sunset rollover
+// and alongside a weather fetch once NTP_MAX_AGE_SECONDS has passed.
+//
+// Success means an NTP reply actually arrived. Checking the year, as before,
+// passes instantly whenever the clock was already roughly right.
+#define NTP_MAX_AGE_SECONDS (6 * 3600)
+RTC_DATA_ATTR time_t lastNtpEpoch = 0;
+static volatile bool ntpReplyArrived = false;
+static void onNtpReply(struct timeval*) { ntpReplyArrived = true; }
+String logClockFix = "n/a";   // seconds the last sync moved the clock
+
+bool syncClockFromNtp(uint32_t timeoutMs) {
+  bool wasSynced = clockIsSynced();
+  struct timeval before, after;
+  ntpReplyArrived = false;
+  sntp_set_time_sync_notification_cb(onNtpReply);
+  gettimeofday(&before, NULL);
+  uint32_t startMs = millis();
+  configTime(GMT_OFFSET_SEC, DST_OFFSET_SEC, "pool.ntp.org", "time.google.com");
+  while (!ntpReplyArrived && millis() - startMs < timeoutMs) delay(20);
+  if (!ntpReplyArrived) {
+    Serial.println("NTP: no reply");
+    logClockFix = "noReply";
+    return false;
+  }
+  uint32_t elapsedMs = millis() - startMs;
+  gettimeofday(&after, NULL);
+  lastNtpEpoch = after.tv_sec;
+  if (wasSynced) {
+    double fix = (double)(after.tv_sec - before.tv_sec)
+               + (after.tv_usec - before.tv_usec) / 1e6 - elapsedMs / 1000.0;
+    char buf[24];
+    snprintf(buf, sizeof(buf), "%+.1fs", fix);
+    logClockFix = buf;
+  } else {
+    logClockFix = "firstSync";
+  }
+  Serial.printf("NTP: synced, clock moved %s\n", logClockFix.c_str());
+  return true;
+}
 
 // ---- WiFi / Location Setup (captive portal) ----
 WebServer provisionServer(80);
@@ -642,14 +822,16 @@ const char* PROVISION_FORM_HTML =
   "<p>Enter your WiFi network and zip code below.</p>"
   "<form action='/save' method='POST'>"
   "<label>WiFi Network Name</label><input name='ssid' value='%s' maxlength='32' required>"
-  "<label>WiFi Password</label><input name='pass' type='password' value='%s' maxlength='63'>"
+  "<label>WiFi Password</label><input name='pass' type='password' maxlength='63' placeholder='Leave blank to keep the saved one'>"
   "<label>Zip Code</label><input name='zip' value='%s' maxlength='5' pattern='[0-9]{5}' inputmode='numeric'>"
   "<button type='submit'>Save &amp; Connect</button>"
   "</form></body></html>";
 
+// The saved password is never written into this page: the setup network is
+// open, so anyone in range could otherwise read it out of the HTML.
 void handleProvisionRoot() {
   char page[1400];
-  snprintf(page, sizeof(page), PROVISION_FORM_HTML, wifiSsid, wifiPassword, zipCode);
+  snprintf(page, sizeof(page), PROVISION_FORM_HTML, wifiSsid, zipCode);
   provisionServer.send(200, "text/html", page);
 }
 
@@ -667,8 +849,11 @@ void handleProvisionSave() {
     return;
   }
 
+  // Blank password + unchanged network = keep the saved password (e.g. only
+  // the zip changed). Blank + a different network = an open network.
+  bool keepPassword = newPass.length() == 0 && newSsid == wifiSsid;
   newSsid.toCharArray(wifiSsid, sizeof(wifiSsid));
-  newPass.toCharArray(wifiPassword, sizeof(wifiPassword));
+  if (!keepPassword) newPass.toCharArray(wifiPassword, sizeof(wifiPassword));
   newZip.toCharArray(zipCode, sizeof(zipCode));
 
   prefs.putString("wifiSsid", wifiSsid);
@@ -883,7 +1068,7 @@ bool fetchTorahQuotesCSV() {
 // fully populated). Schema: semicolon-delimited (not comma), chosen
 // specifically so quote text can contain literal commas without needing
 // any quote-escaping logic -- see field order below.
-//   ParshaName;Day;ParshaHebrew;AliyahRange;QuoteHebrew;QuoteEnglish
+//   ParshaName;Day;ParshaHebrew;AliyahRange;QuoteHebrew;QuoteEnglish;Location
 // Only ParshaName, Day, QuoteHebrew, QuoteEnglish are read at runtime;
 // ParshaHebrew/AliyahRange exist purely as human-editing aids in the
 // source file and are skipped here.
@@ -1002,13 +1187,24 @@ bool findTodayQuote(const String& parshaName, int day, String& outHe, String& ou
     if (line.length() == 0) continue;
     if (!skippedHeader) { skippedHeader = true; continue; }
 
-    // Manual split on ';' -- fields[0]=ParshaName, [1]=Day, [4]=QuoteHebrew, [5]=QuoteEnglish
-    int idx[6]; int fieldStart = 0; int fieldNum = 0;
-    String fields[6];
-    for (int i = 0; i <= (int)line.length() && fieldNum < 6; i++) {
-      if (i == (int)line.length() || line[i] == ';') {
-        fields[fieldNum++] = line.substring(fieldStart, i);
-        fieldStart = i + 1;
+    // Split on ';', except inside "..." -- a quote that itself contains a
+    // semicolon is exported wrapped in double quotes, and used to be cut off
+    // at that semicolon. Doubled quotes inside a quoted field mean one quote.
+    // fields[0]=ParshaName, [1]=Day, [4]=QuoteHebrew, [5]=QuoteEnglish,
+    // [6]=Location (verse reference; optional, absent in older files)
+    String fields[7];
+    int fieldNum = 1;
+    bool inQuotes = false;
+    for (int i = 0; i < (int)line.length(); i++) {
+      char c = line[i];
+      if (c == '"') {
+        if (inQuotes && line[i + 1] == '"') { fields[fieldNum - 1] += c; i++; }
+        else inQuotes = !inQuotes;
+      } else if (c == ';' && !inQuotes) {
+        if (fieldNum == 7) break;
+        fieldNum++;
+      } else {
+        fields[fieldNum - 1] += c;
       }
     }
     if (fieldNum < 6) continue; // malformed row, skip rather than crash
@@ -1034,85 +1230,94 @@ int computeTodayDayOfWeek(time_t nowUTC) {
   return weekday0to6 + 1; // 1=Sunday .. 7=Saturday
 }
 
-// ---- NEW 2026-07-14: real ADC-based battery reading, OFF by default ----
-// readBatteryPct() below has never actually measured battery voltage --
-// despite BATT_ADC_PIN being #defined, it was completely unused. The
-// existing method is a pure time-based GUESS: it assumes 100% whenever
-// USB was last seen connected, then linearly decays over
-// ASSUMED_BATTERY_LIFE_SECONDS with no real measurement backing it up
-// at all, which is exactly why the percentage/behavior looked
-// untrustworthy.
-// This function reads the real battery voltage via BATT_ADC_PIN and
-// maps it to a percentage via a simple linear LiPo curve. It is NOT
-// enabled by default (BATTERY_USE_ADC starts at 0) because
-// BATTERY_DIVIDER_RATIO below is an UNVERIFIED placeholder (a common
-// value for a simple 1:1 resistor divider) -- using the wrong ratio
-// would silently produce a confidently-wrong percentage, which is worse
-// than the current honest (labeled) approximation. Flip
-// BATTERY_USE_ADC to 1 only after confirming the real ratio against a
-// multimeter reading on actual hardware (see chat for how to do this).
-#define BATTERY_USE_ADC 0
-#define BATTERY_DIVIDER_RATIO 2.0f   // TODO-VERIFY against real hardware
-#define BATTERY_EMPTY_V 3.3f         // typical LiPo "empty" cutoff
-#define BATTERY_FULL_V  4.2f         // typical LiPo "full" charge
-int readBatteryPctFromVoltage() {
-  int mv = analogReadMilliVolts(BATT_ADC_PIN);
-  float voltage = (mv / 1000.0f) * BATTERY_DIVIDER_RATIO;
-  float frac = (voltage - BATTERY_EMPTY_V) / (BATTERY_FULL_V - BATTERY_EMPTY_V);
-  if (frac < 0) frac = 0;
-  if (frac > 1) frac = 1;
-  int pct = (int)(frac * 100.0f);
-  Serial.printf("Battery (ADC): raw %dmV -> %.2fV (ratio %.2f) -> %d%%\n",
-    mv, voltage, BATTERY_DIVIDER_RATIO, pct);
-  return pct;
+// ---- Battery (rewritten 2026-12-21) ----
+// The battery reaches BATT_ADC_PIN through a divider: Vbat = pin * 460/360
+// (sqfmi/Watchy, src/Watchy.h, for this board). The ESP32-S3 can't measure
+// more than ~3.1V on a pin, so anything above ~3.95V reads as the same
+// clipped number. That is why every July reading was exactly 3114mV.
+//
+//   Below the ceiling: use the measured voltage.
+//   Above it (roughly the top 30%): count down from the last known level.
+//   On USB: count up by TIME charged, so a 5-second top-up adds nothing.
+//     Voltage reads high while charging, so there it is only an upper limit.
+//
+// The two rates are assumptions. They only matter in the top 30% and while
+// charging; the measured voltage takes over below that. battMv in the wake
+// log is there to check all of this against a real discharge.
+#define BATT_DIVIDER (460.0f / 360.0f)
+#define BATT_PIN_CEILING_MV 3080
+#define BATT_CEILING_PCT 68.0f           // level at which the pin clips
+#define BATT_DRAIN_PCT_PER_HOUR 1.0f     // ~4 days per charge
+#define BATT_CHARGE_PCT_PER_HOUR 33.0f   // ~3 hours from empty
+
+// Typical resting LiPo curve; far from linear between full and empty.
+float lipoPercent(float v) {
+  static const float V[]   = {3.27, 3.61, 3.69, 3.73, 3.77, 3.80, 3.84, 3.87, 3.95, 4.02, 4.11, 4.20};
+  static const float PCT[] = {   0,    5,   10,   20,   30,   40,   50,   60,   70,   80,   90,  100};
+  if (v <= V[0]) return 0;
+  for (int i = 1; i < 12; i++) {
+    if (v < V[i]) return PCT[i-1] + (PCT[i] - PCT[i-1]) * (v - V[i-1]) / (V[i] - V[i-1]);
+  }
+  return 100;
+}
+
+// Pure step function: everything it needs comes in as arguments.
+float nextBatteryEstimate(float est, float hours, bool usb, bool chargeDone, int pinMv) {
+  bool readable = pinMv < BATT_PIN_CEILING_MV;
+  float measured = readable ? lipoPercent(pinMv / 1000.0f * BATT_DIVIDER) : 0;
+
+  if (est < 0) est = readable ? measured : (usb ? BATT_CEILING_PCT : 85.0f);
+  if (usb) {
+    est += hours * BATT_CHARGE_PCT_PER_HOUR;
+    if (readable && est > measured) est = measured;
+    if (chargeDone) est = 100;
+  } else {
+    est -= hours * BATT_DRAIN_PCT_PER_HOUR;
+    if (readable) {
+      // Follow the voltage down. Ignore small rises, which are just the cell
+      // recovering after WiFi, so the gauge doesn't bob up and down.
+      if (est > measured || measured - est > 8) est = measured;
+    } else if (est < BATT_CEILING_PCT) {
+      est = BATT_CEILING_PCT;
+    }
+  }
+  return est < 0 ? 0 : (est > 100 ? 100 : est);
 }
 
 int readBatteryPct() {
   pinMode(USB_DET_PIN, INPUT);
-  bool usbConnected = (digitalRead(USB_DET_PIN) == 1);
-  time_t now; time(&now);
-
-  if (usbConnected) {
-    lastUsbConnectedEpoch = now;
-    wasUsbConnected = true;
-    haveUsbBaseline = true;
-    Serial.println("Battery: USB connected -> reporting 100%");
-    return 100;
-  }
-
-#if BATTERY_USE_ADC
-  return readBatteryPctFromVoltage();
-#else
-  if (wasUsbConnected) {
-    Serial.println("Battery: USB just disconnected -- starting discharge countdown from now");
-    lastUsbConnectedEpoch = now;
-    wasUsbConnected = false;
-  }
-
-  if (!haveUsbBaseline) {
-    Serial.println("Battery: no USB baseline yet -- charge level unknown");
-    return -1;
-  }
-
-  double elapsedSec = difftime(now, lastUsbConnectedEpoch);
-  double frac = 1.0 - (elapsedSec / (double)ASSUMED_BATTERY_LIFE_SECONDS);
-  if (frac < 0) frac = 0;
-  if (frac > 1) frac = 1;
-  int pct = (int)(frac * 100.0);
-  Serial.printf("Battery: %.1f hours since USB disconnected -> estimated %d%%\n",
-    elapsedSec / 3600.0, pct);
-  return pct;
-#endif
-}
-
-bool isCharging() {
   pinMode(CHRG_STATUS_PIN, INPUT_PULLUP);
-  pinMode(USB_DET_PIN, INPUT);
-  int chrgRaw = digitalRead(CHRG_STATUS_PIN);
-  int usbRaw  = digitalRead(USB_DET_PIN);
-  Serial.printf("CHRG_STATUS_PIN(10) raw=%d   USB_DET_PIN(21) raw=%d\n", chrgRaw, usbRaw);
-  return usbRaw == 1;
+  battUsb = digitalRead(USB_DET_PIN) == HIGH;
+  battChrgRaw = digitalRead(CHRG_STATUS_PIN);
+
+  analogSetPinAttenuation(BATT_ADC_PIN, ADC_11db);
+  uint32_t sum = 0;
+  for (int i = 0; i < 16; i++) sum += analogReadMilliVolts(BATT_ADC_PIN);
+  battPinMv = sum / 16;
+
+  // The charger should pull its status pin LOW while charging and let go when
+  // finished. HIGH alone proves nothing (it could be unconnected), so it only
+  // counts as "full" after we have seen it LOW on this same plug-in.
+  if (!battUsb) battSawCharging = false;
+  else if (battChrgRaw == LOW) battSawCharging = true;
+  bool chargeDone = battUsb && battSawCharging && battChrgRaw == HIGH;
+
+  time_t now; time(&now);
+  float hours = 0;
+  if (now >= MIN_PLAUSIBLE_EPOCH) {
+    if (battEstimateEpoch >= MIN_PLAUSIBLE_EPOCH && now > battEstimateEpoch)
+      hours = (now - battEstimateEpoch) / 3600.0f;
+    battEstimateEpoch = now;
+  }
+  battEstimate = nextBatteryEstimate(battEstimate, hours, battUsb, chargeDone, battPinMv);
+  Serial.printf("Battery: pin %dmV (%.2fV%s) usb=%d chrg=%d -> %.0f%%\n",
+    battPinMv, battPinMv / 1000.0f * BATT_DIVIDER,
+    battPinMv >= BATT_PIN_CEILING_MV ? "+, clipped" : "", battUsb, battChrgRaw, battEstimate);
+  return (int)(battEstimate + 0.5f);
 }
+
+// Plugged in and not yet full. Call after readBatteryPct().
+bool isCharging() { return battUsb && battEstimate < 99.5f; }
 
 static time_t utcTmToEpoch(int y, int mo, int d, int h, int mi, int s) {
   int yy = y - (mo <= 2 ? 1 : 0);
@@ -3293,34 +3498,6 @@ void drawSettings() {
   u8g2Fonts.print("DOWN: move    HOLD: toggle");
 }
 
-// ---- Button hold polling (2026-08-16) ----
-// Returns true only if the button is still held after thresholdMs. Returns
-// EARLY on release, so a tap costs no wall-clock time and, critically, any
-// release before the threshold is reported as a tap rather than falling into
-// a dead zone where neither the tap action nor the hold action fires.
-bool pollHold(int pin, unsigned long thresholdMs) {
-  pinMode(pin, INPUT_PULLUP);
-  unsigned long start = millis();
-  while (digitalRead(pin) == LOW && (millis() - start) < thresholdMs) {
-    delay(20);
-  }
-  return (millis() - start) >= thresholdMs;
-}
-
-// Deep sleep re-arms EXT1 with ESP_EXT1_WAKEUP_ANY_LOW, so a button still
-// being held when we sleep wakes the chip again immediately. After a HOLD
-// action that matters: releasing a 4-second press takes a moment, and without
-// this the watch would wake straight back up and read the release as a fresh
-// tap -- opening the shiviti and then instantly paging forward. Bounded by a
-// timeout so a physically stuck button can't hang the wake.
-void waitForRelease(int pin, unsigned long timeoutMs) {
-  pinMode(pin, INPUT_PULLUP);
-  unsigned long start = millis();
-  while (digitalRead(pin) == LOW && (millis() - start) < timeoutMs) {
-    delay(20);
-  }
-}
-
 // ---- Always-RTL print helpers (2026-08-16) ----
 // printHebrewCentered()/printHebrewRight() deliberately SKIP the RTL reversal
 // when languageEnglish is true, because everywhere else in this file they are
@@ -3482,37 +3659,6 @@ void drawCurrentScreen(time_t now, const String& heroTime, int battPct, bool syn
   }
 }
 
-void dumpPartitionTable() {
-  Serial.println("---- Real partition table (from device) ----");
-  Preferences partDumpPrefs;
-  partDumpPrefs.begin("shaon", false);
-  String dump = "";
-  esp_partition_iterator_t it = esp_partition_find(ESP_PARTITION_TYPE_DATA,
-    ESP_PARTITION_SUBTYPE_ANY, NULL);
-  bool foundAny = false;
-  while (it != NULL) {
-    const esp_partition_t* p = esp_partition_get(it);
-    char line[96];
-    snprintf(line, sizeof(line), "label=%-10s subtype=0x%02x offset=0x%06lx size=0x%06lx (%luKB)\n",
-      p->label, p->subtype, (unsigned long)p->address,
-      (unsigned long)p->size, (unsigned long)(p->size / 1024));
-    Serial.print(line);
-    dump += line;
-    foundAny = true;
-    it = esp_partition_next(it);
-  }
-  esp_partition_iterator_release(it);
-  if (!foundAny) {
-    const char* msg = "(no data partitions found at all -- partition table itself may be wrong/missing)\n";
-    Serial.println(msg);
-    dump += msg;
-  }
-  partDumpPrefs.putString("partdump", dump);
-  partDumpPrefs.end();
-  Serial.println("---------------------------------------------");
-  Serial.println("(also saved to NVS key 'partdump' in case this was missed live)");
-}
-
 // ---- NEW 2026-07-13: shared initial data-fetch sequence ----
 // Extracted from the original freshBoot block so the SAME logic can be
 // reused by the new retry-with-backoff mechanism below (see
@@ -3533,17 +3679,11 @@ bool attemptInitialDataFetch() {
     Serial.println("attemptInitialDataFetch: WiFi connect failed");
     return false;
   }
-  configTime(GMT_OFFSET_SEC, DST_OFFSET_SEC, "pool.ntp.org");
+  // If NTP doesn't answer but the clock was already set earlier this power
+  // cycle, carry on with it: slightly drifted beats no data at all.
   struct tm ti;
-  bool synced = false;
-  for (int attempt = 0; attempt < 20; attempt++) {
-    if (getLocalTime(&ti, 1000) && (ti.tm_year + 1900) >= 2025) {
-      synced = true;
-      break;
-    }
-    delay(500);
-  }
-  if (!synced) {
+  bool synced = syncClockFromNtp(30000) || clockIsSynced();
+  if (!synced || !getLocalTime(&ti, 1000)) {
     Serial.println("attemptInitialDataFetch: NTP sync failed");
     wifiOff();
     return false;
@@ -3571,6 +3711,9 @@ bool attemptInitialDataFetch() {
   return false;
 }
 
+// Set by anything that needs the slower full refresh on the next draw.
+static bool fullRefreshRequested = false;
+
 // ---- Settings row activation, extracted 2026-08-16 ----
 // Previously inlined inside DOWN's hold branch, which made DOWN the only
 // button that could operate Settings at all. Now that BOTH top buttons can
@@ -3594,12 +3737,14 @@ void goToSleepUntilNextMinute() {
   int secsToNextMin = 60 - stm.tm_sec;
   if (secsToNextMin <= 0) secsToNextMin = 60;
   esp_sleep_enable_timer_wakeup((uint64_t)secsToNextMin * 1000000ULL);
-  esp_sleep_enable_ext1_wakeup(BTN_PIN_MASK, ESP_EXT1_WAKEUP_ANY_LOW);
+  uint64_t wakeMask = BTN_PIN_MASK & ~stuckButtonMask;
+  if (wakeMask) esp_sleep_enable_ext1_wakeup(wakeMask, ESP_EXT1_WAKEUP_ANY_LOW);
   esp_deep_sleep_start();
 }
 
 void activateSettingsRow() {
   Serial.printf("Settings row %d activated\n", settingsCursor);
+    if (settingsCursor >= 9) fullRefreshRequested = true;  // full-screen takeovers
     if (settingsCursor == 0) {
       languageEnglish = !languageEnglish;
       prefs.putBool("lang", languageEnglish);
@@ -3633,6 +3778,7 @@ void activateSettingsRow() {
       // through that same form -- holding down on either row
       // launches identical setup.
       startProvisioning();
+      discardButtonPresses();
       // ---- BUG FIX 2026-08-16: THE ROOT CAUSE OF THE COLORADO ----
       // "watch frozen after changing WiFi settings" FAILURE.
       //
@@ -3702,52 +3848,223 @@ void activateSettingsRow() {
       // Serve Debug Log, shifted from cursor 10 to 11 to make
       // room for Zip's new real cursor slot at 10.
       startLogServer();
+      discardButtonPresses();
     }
 }
 
+// ---- Button actions (2026-12-21) ----
+// Lifted out of setup() so queued presses can be handled at any point in a
+// wake, not only as its first step.
+bool handleButtonPresses() {
+  bool any = false;
+  while (buttonPending()) {
+    const uint32_t mySlot = btnTail;
+    const ButtonPress& p = btnQueue[mySlot % BTN_QUEUE_SIZE];
+    any = true;
+
+    if (shivitiMode) {
+      // Top pair pages through shiviti -> alef .. tav; either bottom button
+      // dismisses and restores the screen underneath. No holds in here: a
+      // long press on the top pair is simply a page turn. These pages stay up
+      // indefinitely with no later refresh to tidy them, so always draw clean.
+      fullRefreshRequested = true;
+      if (p.pin == BACK_BTN_PIN) {
+        shivitiIndex = (shivitiIndex + SHIVITI_PAGE_COUNT - 1) % SHIVITI_PAGE_COUNT;
+      } else if (p.pin == UP_BTN_PIN) {
+        shivitiIndex = (shivitiIndex + 1) % SHIVITI_PAGE_COUNT;
+      } else {
+        shivitiMode = false;
+        shivitiIndex = 0;
+        currentScreen = screenBeforeShiviti;
+      }
+
+    } else if (p.pin == MENU_BTN_PIN || p.pin == DOWN_BTN_PIN) {
+      // Bottom pair: previous / next enabled screen. Settings (6) is always on.
+      int step = (p.pin == DOWN_BTN_PIN) ? 1 : NUM_SCREENS - 1;
+      int target = currentScreen;
+      for (int tries = 0; tries < NUM_SCREENS; tries++) {
+        target = (target + step) % NUM_SCREENS;
+        if (target == 6 || screenEnabled[target]) break;
+      }
+      currentScreen = target;
+
+    } else if (currentScreen == 6) {
+      // Settings, top pair: tap moves the cursor, hold activates the row.
+      if (pressWasHold(p, SETTINGS_HOLD_MS)) {
+        activateSettingsRow();
+      } else {
+        // 12 cursor stops (0-11); +11 is -1 modulo 12.
+        settingsCursor = (settingsCursor + (p.pin == BACK_BTN_PIN ? 11 : 1)) % 12;
+      }
+
+    } else if (p.pin == BACK_BTN_PIN) {
+      fullRefreshRequested = true;   // top-left: redraw cleanly
+
+    } else if (pressWasHold(p, SHIVITI_HOLD_MS)) {
+      screenBeforeShiviti = currentScreen;
+      shivitiMode = true;
+      shivitiIndex = 0;
+      fullRefreshRequested = true;
+
+    } else {
+      // Any release before SHIVITI_HOLD_MS is a tap, so there is no
+      // in-between duration that does nothing.
+      languageEnglish = !languageEnglish;
+      prefs.putBool("lang", languageEnglish);
+    }
+
+    // A setup screen may already have discarded the queue.
+    if (btnTail == mySlot) btnTail = mySlot + 1;
+  }
+  return any;
+}
+
+// ---- Wake-cycle steps (2026-12-21) ----
+// setup() used to be one straight line: read buttons, network, draw, sleep.
+// These are its pieces, so a wake can draw first and fetch second, and can
+// draw again if a button is pressed while it is still awake.
+static String logRollover = "n/a";
+static String logWeather  = "n/a";
+static String logRetry    = "n/a";
+static int    lastBattPct = -1;
+static bool   lastSyncFresh = false;
+
+// Button-driven draws use the quick partial refresh (~0.5s) rather than the
+// flashing full one (~2s). Switching between whole screens leaves more
+// ghosting than a ticking minute does, so each one counts as several minutes
+// towards the periodic full refresh that clears it.
+#define FULL_REFRESH_EVERY 60
+#define BUTTON_DRAW_GHOST_WEIGHT 8
+
+void renderNow(bool forceFull, int ghostWeight) {
+  time_t now; time(&now);
+  String heroTime = haveData ? computeHalachicTime(now) : "—";
+  lastBattPct = readBatteryPct();
+  bool charging = isCharging();
+  lastSyncFresh = haveData && lastSyncEpoch > 0 &&
+                  (now - lastSyncEpoch) < SYNC_STALE_SECONDS;
+
+  bool full = forceFull || fullRefreshRequested || wakesSinceFullRefresh >= FULL_REFRESH_EVERY;
+  fullRefreshRequested = false;
+  if (full) {
+    wakesSinceFullRefresh = 0;
+    display.setFullWindow();
+  } else {
+    wakesSinceFullRefresh += ghostWeight;
+    display.setPartialWindow(0, 0, display.width(), display.height());
+  }
+  display.firstPage();
+  do { drawCurrentScreen(now, heroTime, lastBattPct, lastSyncFresh, charging); } while (display.nextPage());
+  Serial.printf("Rendered screen %d (%s), halachic %s\n",
+    currentScreen, full ? "full" : "partial", heroTime.c_str());
+}
+
+// MODIFIED 2026-08-16: added the clockIsSynced() guard. Without it, an
+// unsynced clock (time() still near 0 after a power loss) compared
+// against a stale, large sunsetEpoch silently suppresses the rollover
+// forever; and the mirror-image case would stamp lastSyncEpoch /
+// lastSuccessfulUpdateEpoch from a 1970 clock, reproducing the same
+// false-success signature this session's main fix removes from the
+// provisioning path. If the clock isn't real, no epoch comparison in
+// this block means anything, so don't make one.
+bool rolloverDue() {
+  time_t now; time(&now);
+  return haveData && clockIsSynced() && now > sunsetEpoch;
+}
+
+// afterButton: running behind a screen the user just asked for, so stand
+// aside if they press something else. The next wake picks it up again.
+void runSunsetRollover(bool afterButton) {
+  Serial.println("Past sunset — Jewish day rolled over, re-fetching");
+  time_t oldSunset = sunsetEpoch;
+  bool rolloverOk = false;
+  bool wifiOk = wifiConnect(afterButton);
+  if (!wifiOk && afterButton && buttonPending()) {
+    wifiOff();
+    logRollover = "postponed";
+    return;
+  }
+  if (wifiOk) {
+    // Correct the clock before deciding which day to fetch. If it turns out
+    // the clock was fast and sunset hasn't happened yet, there is nothing to
+    // roll over: keep today's data and let a later wake do it.
+    syncClockFromNtp(20000);
+    if (!rolloverDue()) {
+      wifiOff();
+      logRollover = "early(clockWasFast)";
+      return;
+    }
+    time_t now; time(&now);
+    int gy, gm, gd;
+    epochToLocalYMD(now + 86400, &gy, &gm, &gd);
+    bool okZ = fetchZmanim(gy,gm,gd);
+    fetchHebrewDate(gy,gm,gd);
+    fetchOmerDay(gy,gm,gd);
+    fetchNextHoliday(gy,gm,gd,now); // always -- also refreshes parasha
+    moonFrac = calcMoonFraction(gy,gm,gd);
+    // Refresh the Torah Quotes CSV once per Jewish day on this same WiFi
+    // connection. A failed fetch leaves the previous cached copy in place.
+    fetchTorahQuotesCSV();
+    wifiOff();
+    if (okZ && sunsetEpoch > oldSunset) {
+      rolloverOk = true;
+      time(&lastSyncEpoch);
+      time(&lastSuccessfulUpdateEpoch);
+    } else {
+      Serial.println("Rollover fetch did not produce a newer sunset — will retry next wake");
+    }
+  } else {
+    Serial.println("WiFi failed during sunset rollover — will retry next wake");
+  }
+  if (!rolloverOk) haveData = false;
+  logRollover = String(wifiOk ? "wifiOK" : "wifiFAIL") + "/" + (rolloverOk ? "rolloverOK" : "rolloverFAIL");
+}
+
+// Runs after the minute has been drawn, so slow WiFi never holds up the time.
+// New weather appears on the next draw, at most a minute later.
+void runWeatherUpdate() {
+  if (wakesSinceWeatherFetch < 30) {
+    wakesSinceWeatherFetch++;
+    return;
+  }
+  bool wifiOk = wifiConnect(true);
+  if (!wifiOk && buttonPending()) {
+    wifiOff();
+    logWeather = "postponed";   // counter untouched, so the next wake retries
+    return;
+  }
+  bool weatherOk = false;
+  if (wifiOk) {
+    time_t now; time(&now);
+    long ntpAge = (long)(now - lastNtpEpoch);
+    if (ntpAge < 0 || ntpAge > NTP_MAX_AGE_SECONDS) syncClockFromNtp(8000);
+    weatherOk = fetchWeather();
+    wifiOff();
+  }
+  logWeather = String(wifiOk ? "wifiOK" : "wifiFAIL") + "/" + (weatherOk ? "fetchOK" : "fetchFAIL");
+  wakesSinceWeatherFetch = 0;
+}
+
 void setup(){
-  Serial.begin(115200);
   esp_sleep_wakeup_cause_t wake = esp_sleep_get_wakeup_cause();
   bool freshBoot = (wake!=ESP_SLEEP_WAKEUP_TIMER && wake!=ESP_SLEEP_WAKEUP_EXT1);
-
-  if (freshBoot) {
-    delay(3000);
-  } else {
-    delay(200);
-  }
+  beginButtonCapture(wake == ESP_SLEEP_WAKEUP_EXT1 ? esp_sleep_get_ext1_wakeup_status() : 0, freshBoot);
+  Serial.begin(115200);
+  if (freshBoot) delay(3000);   // lets a USB serial monitor attach
 
   // ---- Shiviti mode: skip timer wakes entirely (2026-08-16) ----
   // E-paper holds its last frame with zero power and the shiviti pages are
   // completely static, so a once-a-minute wake has nothing to redraw. Bailing
   // out here before display init, WiFi, fetching and logging is what keeps the
-  // mode from costing anything: a full refresh is ~2s of active draw, and at
-  // one per minute that would dwarf the normal duty cycle for a screen whose
-  // whole purpose is to be left alone and looked at.
+  // mode from costing anything.
   //
   // Deliberate consequence: no clock updates while the shiviti is up. The mode
   // persists until dismissed with a bottom button -- there is no idle timeout.
-  // Button wakes (ESP_SLEEP_WAKEUP_EXT1) fall through normally, so the mode
-  // stays fully responsive.
-  if (shivitiMode && wake == ESP_SLEEP_WAKEUP_TIMER) {
-    Serial.println("Shiviti mode: timer wake, nothing to redraw -- back to sleep");
+  if (shivitiMode && wake == ESP_SLEEP_WAKEUP_TIMER && !buttonPending()) {
     goToSleepUntilNextMinute();
   }
 
-  {
-    Preferences prevDump;
-    prevDump.begin("shaon", true);
-    String saved = prevDump.getString("partdump", "");
-    prevDump.end();
-    if (saved.length() > 0) {
-      Serial.println("---- Partition table saved from a PREVIOUS boot (NVS) ----");
-      Serial.print(saved);
-      Serial.println("------------------------------------------------------------");
-    }
-  }
-  dumpPartitionTable();
-
   ensureLittleFsMounted();
-
   prefs.begin("shaon", false);
 
   SPI.begin(SPI_SCK,SPI_MISO,SPI_MOSI,DISPLAY_CS);
@@ -3757,108 +4074,9 @@ void setup(){
   u8g2Fonts.setForegroundColor(GxEPD_BLACK);
   u8g2Fonts.setBackgroundColor(GxEPD_WHITE);
 
-  bool screenChanged = false;
-  bool forceRefreshOnly = false;
-  if (wake == ESP_SLEEP_WAKEUP_EXT1) {
-    uint64_t wakeStatus = esp_sleep_get_ext1_wakeup_status();
-
-    if (shivitiMode) {
-      // ---- SHIVITI MODE ----
-      // Intercepts every button. Top pair pages through shiviti -> alef .. tav;
-      // either bottom button dismisses and restores the screen that was showing
-      // when the mode was entered. No hold behaviour anywhere in here: a long
-      // press on the top pair is simply a page turn, so holding top-right does
-      // not re-enter the mode it is already in.
-      if (wakeStatus & (1ULL << BACK_BTN_PIN)) {
-        shivitiIndex = (shivitiIndex + SHIVITI_PAGE_COUNT - 1) % SHIVITI_PAGE_COUNT;
-        screenChanged = true;
-        Serial.printf("Shiviti: top-left -> page %d\n", shivitiIndex);
-      } else if (wakeStatus & (1ULL << UP_BTN_PIN)) {
-        shivitiIndex = (shivitiIndex + 1) % SHIVITI_PAGE_COUNT;
-        screenChanged = true;
-        Serial.printf("Shiviti: top-right -> page %d\n", shivitiIndex);
-      } else if (wakeStatus & ((1ULL << MENU_BTN_PIN) | (1ULL << DOWN_BTN_PIN))) {
-        shivitiMode = false;
-        shivitiIndex = 0;
-        currentScreen = screenBeforeShiviti;
-        screenChanged = true;
-        Serial.printf("Shiviti dismissed -> back to screen %d\n", currentScreen);
-      }
-
-    } else {
-      // ---- bottom-left: previous screen ----
-      if (wakeStatus & (1ULL << MENU_BTN_PIN)) {
-        int prev = currentScreen;
-        for (int tries = 0; tries < NUM_SCREENS; tries++) {
-          prev = (prev - 1 + NUM_SCREENS) % NUM_SCREENS;
-          if (prev == 6 || screenEnabled[prev]) break;
-        }
-        currentScreen = prev;
-        screenChanged = true;
-        Serial.printf("MENU (bottom-left) -> previous screen %d\n", currentScreen);
-      }
-
-      // ---- bottom-right: next screen ----
-      if (wakeStatus & (1ULL << DOWN_BTN_PIN)) {
-        int next = currentScreen;
-        for (int tries = 0; tries < NUM_SCREENS; tries++) {
-          next = (next + 1) % NUM_SCREENS;
-          if (next == 6 || screenEnabled[next]) break;
-        }
-        currentScreen = next;
-        screenChanged = true;
-        Serial.printf("DOWN (bottom-right) -> next screen %d\n", currentScreen);
-      }
-
-      // ---- top-left: refresh, or Settings cursor UP ----
-      if (wakeStatus & (1ULL << BACK_BTN_PIN)) {
-        if (currentScreen == 6) {
-          if (pollHold(BACK_BTN_PIN, SETTINGS_HOLD_MS)) {
-            activateSettingsRow();
-            waitForRelease(BACK_BTN_PIN, 3000);
-          } else {
-            // 12 cursor stops (0-11); +11 is -1 modulo 12.
-            settingsCursor = (settingsCursor + 11) % 12;
-            Serial.printf("BACK tapped -> settings cursor up to %d\n", settingsCursor);
-          }
-          screenChanged = true;
-        } else {
-          forceRefreshOnly = true;
-          Serial.println("BACK (top-left) tapped -> forcing screen refresh");
-        }
-      }
-
-      // ---- top-right: language toggle / shiviti, or Settings cursor DOWN ----
-      if (wakeStatus & (1ULL << UP_BTN_PIN)) {
-        if (currentScreen == 6) {
-          if (pollHold(UP_BTN_PIN, SETTINGS_HOLD_MS)) {
-            activateSettingsRow();
-            waitForRelease(UP_BTN_PIN, 3000);
-          } else {
-            settingsCursor = (settingsCursor + 1) % 12;
-            Serial.printf("UP tapped -> settings cursor down to %d\n", settingsCursor);
-          }
-          screenChanged = true;
-        } else {
-          if (pollHold(UP_BTN_PIN, SHIVITI_HOLD_MS)) {
-            screenBeforeShiviti = currentScreen;
-            shivitiMode = true;
-            shivitiIndex = 0;
-            waitForRelease(UP_BTN_PIN, 3000);
-            Serial.printf("UP held %dms -> shiviti opened over screen %d\n",
-              SHIVITI_HOLD_MS, screenBeforeShiviti);
-          } else {
-            // Any release before SHIVITI_HOLD_MS is a tap, so there is no
-            // in-between duration that does nothing.
-            languageEnglish = !languageEnglish;
-            prefs.putBool("lang", languageEnglish);
-            Serial.printf("UP tapped -> language %s\n", languageEnglish ? "English" : "Hebrew");
-          }
-          screenChanged = true;
-        }
-      }
-    }
-  }
+  // On a fresh boot, presses wait until settings are loaded and drawn.
+  bool buttonWake = !freshBoot && handleButtonPresses();
+  time_t lastSyncBefore = lastSyncEpoch;
 
   if (freshBoot) {
     zmanimMethodMGA = prefs.getBool("mga", false);
@@ -3874,6 +4092,7 @@ void setup(){
     savedSsid.toCharArray(wifiSsid, sizeof(wifiSsid));
     savedPass.toCharArray(wifiPassword, sizeof(wifiPassword));
     savedZip.toCharArray(zipCode, sizeof(zipCode));
+    if (prefs.isKey("partdump")) prefs.remove("partdump");  // old diagnostic leftover
     Serial.println("Fresh boot: NTP sync + initial data fetch");
     // REFACTORED 2026-07-13: now calls the shared
     // attemptInitialDataFetch() function (see its definition above
@@ -3897,18 +4116,6 @@ void setup(){
     }
   }
 
-  time_t now; time(&now);
-  struct tm nowtm; localtime_r(&now,&nowtm);
-  Serial.printf("Now: %04d-%02d-%02d %02d:%02d:%02d\n",
-    nowtm.tm_year+1900,nowtm.tm_mon+1,nowtm.tm_mday,nowtm.tm_hour,nowtm.tm_min,nowtm.tm_sec);
-
-  time_t nowUTC = now;
-
-  time_t lastSyncBefore = lastSyncEpoch;
-  String logRollover = "n/a";
-  String logWeather = "n/a";
-  String logRetry = "n/a"; // new wake-log field for this retry mechanism
-
   // ---- NEW 2026-07-13: fresh-boot-failure retry with backoff ----
   // If haveData is still false on an ORDINARY (non-fresh-boot) wake --
   // meaning the initial fresh-boot fetch failed and hasn't succeeded
@@ -3924,7 +4131,9 @@ void setup(){
   // resets to 0 the moment a fetch actually succeeds (handled both here
   // and in attemptInitialDataFetch()'s caller in the freshBoot block
   // above).
-  if (!haveData && !freshBoot) {
+  // Skipped on a button wake: the press gets its screen first, and the timer
+  // wake at the next minute does the retry.
+  if (!haveData && !freshBoot && !buttonWake) {
     // ---- NEW 2026-08-16: third "idle" backoff tier ----
     // The original two-tier schedule bottomed out at one retry every 5
     // wakes and stayed there FOREVER -- there was no give-up tier. A real
@@ -3969,12 +4178,6 @@ void setup(){
         Serial.println("Retry succeeded -- data fetch recovered");
         dataFetchRetryCount = 0;
         logRetry = "attempted/succeeded";
-        // Recompute nowUTC/now in case NTP just corrected the clock
-        // significantly (fresh boot's own code doesn't need this since
-        // it happens before now/nowUTC are first read, but this retry
-        // runs AFTER they were already captured above).
-        time(&now);
-        nowUTC = now;
       } else {
         Serial.println("Retry failed -- will try again per backoff schedule");
         logRetry = "attempted/failed";
@@ -3988,93 +4191,30 @@ void setup(){
     dataFetchRetryCount++;
   }
 
-  // MODIFIED 2026-08-16: added the clockIsSynced() guard. Without it, an
-  // unsynced clock (time() still near 0 after a power loss) compared
-  // against a stale, large sunsetEpoch silently suppresses the rollover
-  // forever; and the mirror-image case would stamp lastSyncEpoch /
-  // lastSuccessfulUpdateEpoch from a 1970 clock, reproducing the same
-  // false-success signature this session's main fix removes from the
-  // provisioning path. If the clock isn't real, no epoch comparison in
-  // this block means anything, so don't make one.
-  if (haveData && clockIsSynced() && nowUTC > sunsetEpoch) {
-    Serial.println("Past sunset — Jewish day rolled over, re-fetching");
-    time_t oldSunset = sunsetEpoch;
-    bool rolloverOk = false;
-    bool wifiOk = wifiConnect();
-    if (wifiOk) {
-      time_t tomorrow = now + 86400;
-      int gy, gm, gd;
-      epochToLocalYMD(tomorrow, &gy, &gm, &gd);
-      bool okZ = fetchZmanim(gy,gm,gd);
-      fetchHebrewDate(gy,gm,gd);
-      fetchOmerDay(gy,gm,gd);
-      fetchNextHoliday(gy,gm,gd,nowUTC); // always -- also refreshes parasha
-      moonFrac = calcMoonFraction(gy,gm,gd);
-      // Refresh the Torah Quotes CSV once per Jewish day, piggybacking
-      // on this same WiFi connection -- no new trigger mechanism
-      // needed since the sunset rollover already fires once per day.
-      // Fetch failures leave the previous cached copy in place (see
-      // fetchTorahQuotesCSV()'s own comments).
-      fetchTorahQuotesCSV();
-      wifiOff();
-      if (okZ && sunsetEpoch > oldSunset) {
-        rolloverOk = true;
-        time(&lastSyncEpoch);
-        time(&lastSuccessfulUpdateEpoch);
-      } else {
-        Serial.println("Rollover fetch did not produce a newer sunset — will retry next wake");
-      }
-    } else {
-      Serial.println("WiFi failed during sunset rollover — will retry next wake");
+  if (!buttonWake && rolloverDue()) runSunsetRollover(false);
+
+  renderNow(freshBoot, buttonWake ? BUTTON_DRAW_GHOST_WEIGHT : 1);
+
+  if (buttonWake) {
+    // Normally the minute timer has already handled this. The exception is
+    // coming back from shiviti mode, which can span a sunset or several.
+    if (!shivitiMode && rolloverDue()) {
+      runSunsetRollover(true);
+      renderNow(false, 1);
     }
-    if (!rolloverOk) {
-      haveData = false;
-    }
-    logRollover = String(wifiOk ? "wifiOK" : "wifiFAIL") + "/" + (rolloverOk ? "rolloverOK" : "rolloverFAIL");
+  } else if (!freshBoot) {
+    runWeatherUpdate();
   }
 
-  if (!freshBoot) {
-    if (wakesSinceWeatherFetch >= 30) {
-      bool wifiOk = wifiConnect();
-      bool weatherOk = false;
-      if (wifiOk) {
-        weatherOk = fetchWeather();
-        wifiOff();
-      }
-      logWeather = String(wifiOk ? "wifiOK" : "wifiFAIL") + "/" + (weatherOk ? "fetchOK" : "fetchFAIL");
-      wakesSinceWeatherFetch = 0;
-    } else {
-      wakesSinceWeatherFetch++;
-    }
+  // Answer anything pressed while we were busy, and don't sleep until every
+  // button is up (see waitForButtonsUp()).
+  while (true) {
+    if (handleButtonPresses()) renderNow(false, BUTTON_DRAW_GHOST_WEIGHT);
+    else if (waitForButtonsUp()) break;
   }
-
-  String heroTime = haveData ? computeHalachicTime(nowUTC) : "—";
-  Serial.printf("Halachic time: %s\n", heroTime.c_str());
-
-  int battPct = readBatteryPct();
-  bool charging = isCharging();
-  Serial.printf("Charging: %s\n", charging ? "yes" : "no");
-  bool syncFresh = haveData && lastSyncEpoch > 0 &&
-                   (now - lastSyncEpoch) < SYNC_STALE_SECONDS;
-  Serial.printf("Sync fresh: %s (%ld sec since last)\n",
-    syncFresh ? "yes" : "no", (long)(now - lastSyncEpoch));
-
-  bool doFullRefresh = freshBoot || screenChanged || forceRefreshOnly || (wakesSinceFullRefresh >= 60);
-  if (doFullRefresh) wakesSinceFullRefresh = 0;
-  else               wakesSinceFullRefresh++;
-
-  if (doFullRefresh) {
-    display.setFullWindow();
-    display.firstPage();
-    do { drawCurrentScreen(nowUTC, heroTime, battPct, syncFresh, charging); } while (display.nextPage());
-  } else {
-    display.setPartialWindow(0, 0, display.width(), display.height());
-    display.firstPage();
-    do { drawCurrentScreen(nowUTC, heroTime, battPct, syncFresh, charging); } while (display.nextPage());
-  }
-  Serial.printf("Rendered screen %d (%s). Sleeping.\n", currentScreen, doFullRefresh ? "full" : "partial");
 
   {
+    time_t nowUTC; time(&nowUTC);
     const char* wakeReason = freshBoot ? "freshBoot" : (wake == ESP_SLEEP_WAKEUP_EXT1 ? "button" : "timer");
     String line = String(nowUTC) + "\t" + wakeReason +
       "\trollover=" + logRollover +
@@ -4082,7 +4222,7 @@ void setup(){
       "\tretry=" + logRetry +
       "\tsyncBefore=" + String((long)lastSyncBefore) +
       "\tsyncAfter=" + String((long)lastSyncEpoch) +
-      "\tsyncFresh=" + (syncFresh ? "yes" : "no") +
+      "\tsyncFresh=" + (lastSyncFresh ? "yes" : "no") +
       // NEW 2026-08-16: an explicit "is the RTC holding real wall-clock
       // time?" field. The timestamp column already implies this (a value
       // of 1751 obviously isn't a 2026 epoch), but only if you happen to
@@ -4091,11 +4231,21 @@ void setup(){
       // named field means the next diagnosis is a grep, not an inference.
       "\tclockOk=" + (clockIsSynced() ? "yes" : "no") +
       "\tutcOffset=" + String(localUtcOffsetSec) +
-      "\tbattPct=" + String(battPct) +
+      "\tclockFix=" + logClockFix +
+      "\tpresses=" + String((unsigned)btnHead) +
+      "\tawakeMs=" + String(millis()) +
+      "\tbattPct=" + String(lastBattPct) +
+      "\tbattMv=" + String(battPinMv) +
+      "\tusb=" + String((int)battUsb) +
+      "\tchrg=" + String(battChrgRaw) +
       "\tmoonFrac=" + String(moonFrac, 3);
     wakeLogAppend(line);
   }
 
+  // Partial refreshes leave the panel's voltage booster running, and nothing
+  // used to turn it off, so it stayed on through every minute of sleep. The
+  // image and the controller's copy of it both survive this.
+  display.hibernate();
   goToSleepUntilNextMinute();
 }
 
