@@ -108,7 +108,7 @@ point and open `192.168.4.1/log`.
 1784820841  timer  rollover=n/a  weather=n/a  retry=skipped(slow)
             syncBefore=…  syncAfter=…  syncFresh=no  clockOk=yes
             utcOffset=-25200  clockFix=+1.4s  presses=0  awakeMs=1130
-            battPct=69  moonFrac=0.261
+            battPct=69  battMv=3064  usb=0  chrg=1  moonFrac=0.261
 ```
 
 `clockFix` is how far an NTP sync moved the clock on that wake (`n/a` when no
@@ -155,6 +155,12 @@ Things that cost real debugging time and are easy to trip over again.
 - **The clock drifts between NTP syncs.** It runs on the ESP32's internal
   oscillator while asleep, so it is re-synced at every sunset rollover and
   every six hours alongside a weather fetch.
+- **The battery can't be measured above ~3.95V.** The divider (460/360) puts
+  more than the ADC's 3.1V limit on the pin, so `battMv` sits near 3114 until
+  roughly 70%. Above that the level is estimated from time; below it, it is
+  measured.
+- **Call `display.hibernate()` before sleeping.** After a partial refresh the
+  panel's booster otherwise stays on.
 - **Buttons are latched by interrupt while awake** and the watch won't sleep
   with one held down: sleep wakes on a LOW pin, so it would wake straight
   back up and count the same press twice.
