@@ -49,7 +49,8 @@ dismiss it. There is no idle timeout.
 
 Hold **top-left for 4 seconds**, or use Settings → *Power Off*. The watch shows
 a sleeping moon and stops updating. Hold **any button for 2 seconds** to turn
-it back on: a waking sun appears while it resyncs the clock and refetches the day's data. "Off" is
+it back on: a waking sun and a loading bar appear while it resyncs the clock
+and reloads the day's data. "Off" is
 deep sleep without the minute timer, since the board has no power switch, so
 the battery still drains very slowly.
 
@@ -169,7 +170,8 @@ Things that cost real debugging time and are easy to trip over again.
   measured.
 - **Call `display.hibernate()` before sleeping.** After a partial refresh the
   panel's booster otherwise stays on.
-- **Buttons are latched by interrupt while awake** and the watch won't sleep
+- **Buttons are sampled every 5ms while awake**, not read by interrupt: one
+  missed release edge made a tap look like a 4-second hold. And the watch won't sleep
   with one held down: sleep wakes on a LOW pin, so it would wake straight
   back up and count the same press twice.
 - **`display.init(115200, freshBoot)`** — the two-argument form is required

@@ -8,6 +8,7 @@
 #include <ArduinoJson.h>
 #include <esp_sleep.h>
 #include <esp_sntp.h>
+#include <esp_timer.h>
 #include <sys/time.h>
 #include <time.h>
 #include <vector>
@@ -175,15 +176,19 @@ static bool clockIsSynced() { time_t t; time(&t); return t >= MIN_PLAUSIBLE_EPOC
 // Buttons used to be read exactly once per wake, from the EXT1 wake status.
 // Any press that landed while the watch was already awake -- drawing, or on
 // WiFi -- was lost unless it was still held down when the watch slept again.
-// Now every press is latched by a pin interrupt for as long as the watch is
-// awake, and setup() does not sleep until the queue is empty.
+// Now all four pins are sampled every BTN_SAMPLE_MS for as long as the watch
+// is awake, and setup() does not sleep until the queue is empty.
 //
-// Debounce: a falling edge only counts as a new press if the pin has been
-// quiet for BTN_DEBOUNCE_MS. A fall sooner than that is contact bounce, so
-// the press it belongs to is simply marked as still held.
-#define BTN_DEBOUNCE_MS 40
+// Sampled, not interrupt-driven, on purpose. The first version used edge
+// interrupts, and a single missed RELEASE edge left a tap looking like a
+// button still held down -- so four seconds later a language tap opened the
+// shiviti. Sampling reads the real level every time, so it can't get stuck.
+// A change counts once it has held for BTN_STABLE_SAMPLES in a row.
+#define BTN_SAMPLE_MS 5
+#define BTN_STABLE_SAMPLES 4
 #define BTN_QUEUE_SIZE 16
 #define BTN_RELEASE_TIMEOUT_MS 5000
+#define BTN_SETTLE_MS 50
 static const uint8_t BTN_PINS[4] = {MENU_BTN_PIN, BACK_BTN_PIN, UP_BTN_PIN, DOWN_BTN_PIN};
 
 struct ButtonPress {
@@ -195,14 +200,15 @@ struct ButtonPress {
 static ButtonPress btnQueue[BTN_QUEUE_SIZE];
 static volatile uint32_t btnHead = 0;          // next slot to write
 static volatile uint32_t btnTail = 0;          // next slot to read
-static volatile uint32_t btnLastEdgeMs[4];
+static volatile bool     btnDown[4];           // debounced state
+static uint8_t           btnChanged[4];        // samples in a row that disagree with it
 static volatile int      btnOpenSlot[4] = {-1, -1, -1, -1};  // latest press per button
 
 // Buttons still held when we gave up waiting for their release. Left out of
 // the wake mask so a jammed button can't wake the watch in a tight loop.
 RTC_DATA_ATTR uint64_t stuckButtonMask = 0;
 
-static void IRAM_ATTR pushButtonPress(int b, uint32_t pressMs) {
+static void pushButtonPress(int b, uint32_t pressMs) {
   if (btnHead - btnTail >= BTN_QUEUE_SIZE) return;
   int slot = btnHead % BTN_QUEUE_SIZE;
   btnQueue[slot].pin = BTN_PINS[b];
@@ -213,22 +219,23 @@ static void IRAM_ATTR pushButtonPress(int b, uint32_t pressMs) {
   btnHead = btnHead + 1;
 }
 
-static void IRAM_ATTR onButtonEdge(void* arg) {
-  int b = (int)(intptr_t)arg;
+static void sampleButtons(void*) {
   uint32_t nowMs = millis();
-  uint32_t quietMs = nowMs - btnLastEdgeMs[b];
-  btnLastEdgeMs[b] = nowMs;
-  int slot = btnOpenSlot[b];
-  if (digitalRead(BTN_PINS[b]) == LOW) {
-    if (quietMs >= BTN_DEBOUNCE_MS) {
+  for (int b = 0; b < 4; b++) {
+    bool down = digitalRead(BTN_PINS[b]) == LOW;
+    if (down == btnDown[b]) { btnChanged[b] = 0; continue; }
+    if (++btnChanged[b] < BTN_STABLE_SAMPLES) continue;
+    btnChanged[b] = 0;
+    btnDown[b] = down;
+    uint32_t changedMs = nowMs - (BTN_STABLE_SAMPLES - 1) * BTN_SAMPLE_MS;
+    if (down) {
       btnOpenSlot[b] = -1;
-      pushButtonPress(b, nowMs);
-    } else if (slot >= 0) {
-      btnQueue[slot].released = false;
+      pushButtonPress(b, changedMs);
+    } else if (btnOpenSlot[b] >= 0) {
+      btnQueue[btnOpenSlot[b]].releaseMs = changedMs;
+      btnQueue[btnOpenSlot[b]].released = true;
+      btnOpenSlot[b] = -1;
     }
-  } else if (slot >= 0) {
-    btnQueue[slot].releaseMs = nowMs;
-    btnQueue[slot].released = true;
   }
 }
 
@@ -241,23 +248,25 @@ void beginButtonCapture(uint64_t wakeStatus, bool freshBoot) {
     pinMode(BTN_PINS[b], INPUT_PULLUP);
     bool down = digitalRead(BTN_PINS[b]) == LOW;
     if (!down) stuckButtonMask &= ~bit;
-    // Count the pin as already quiet, or a press in the first few ms would be
-    // taken for bounce. The exception is a wake press that was just released.
-    btnLastEdgeMs[b] = ((wakeStatus & bit) && !down) ? nowMs : nowMs - BTN_DEBOUNCE_MS;
+    btnDown[b] = down;
+    btnChanged[b] = 0;
     // A button can also go down in the moment between a timer wake and here.
     // On a fresh boot, a low pin is just the tail of the reset combo.
     bool pressed = (wakeStatus & bit) || (down && !freshBoot && !(stuckButtonMask & bit));
     if (pressed) {
       pushButtonPress(b, 0);   // pressed before millis() started counting
-      if (!down) {
+      if (!down) {             // and already let go: a quick tap
         btnQueue[btnOpenSlot[b]].releaseMs = nowMs;
         btnQueue[btnOpenSlot[b]].released = true;
+        btnOpenSlot[b] = -1;
       }
     }
-    attachInterruptArg(digitalPinToInterrupt(BTN_PINS[b]), onButtonEdge, (void*)(intptr_t)b, CHANGE);
-    // Let go in the instant before the interrupt was armed?
-    if (pressed && down && digitalRead(BTN_PINS[b]) == HIGH) onButtonEdge((void*)(intptr_t)b);
   }
+  esp_timer_create_args_t args = {};
+  args.callback = sampleButtons;
+  args.name = "buttons";
+  esp_timer_handle_t timer;
+  if (esp_timer_create(&args, &timer) == ESP_OK) esp_timer_start_periodic(timer, BTN_SAMPLE_MS * 1000);
 }
 
 bool buttonPending() { return btnHead != btnTail; }
@@ -268,15 +277,9 @@ void discardButtonPresses() { btnTail = btnHead; }
 // ended) while the screen was still drawing.
 bool pressWasHold(const ButtonPress& p, uint32_t thresholdMs) {
   while (true) {
-    uint32_t nowMs = millis();
-    if (p.released) {
-      uint32_t releaseMs = p.releaseMs;
-      if (releaseMs - p.pressMs >= thresholdMs) return true;
-      if (nowMs - releaseMs >= BTN_DEBOUNCE_MS) return false;
-    } else if (nowMs - p.pressMs >= thresholdMs) {
-      return true;
-    }
-    delay(5);
+    if (p.released) return p.releaseMs - p.pressMs >= thresholdMs;
+    if (millis() - p.pressMs >= thresholdMs) return true;
+    delay(BTN_SAMPLE_MS);
   }
 }
 
@@ -284,7 +287,7 @@ bool pressWasHold(const ButtonPress& p, uint32_t thresholdMs) {
 // wake straight back up and read the same press as a second tap. Returns
 // false as soon as a new press arrives; true when it is safe to sleep.
 bool waitForButtonsUp() {
-  uint32_t start = millis();
+  uint32_t start = millis(), upSince = start;
   while (true) {
     if (buttonPending()) return false;
     uint64_t held = 0;
@@ -292,12 +295,14 @@ bool waitForButtonsUp() {
       if (digitalRead(BTN_PINS[b]) == LOW) held |= 1ULL << BTN_PINS[b];
     }
     held &= ~stuckButtonMask;
-    if (!held) return true;
+    // Up, and past any contact bounce, which would wake us as a second press.
+    if (held) upSince = millis();
+    else if (millis() - upSince >= BTN_SETTLE_MS) return true;
     if (millis() - start >= BTN_RELEASE_TIMEOUT_MS) {
       stuckButtonMask |= held;
       return true;
     }
-    delay(10);
+    delay(BTN_SAMPLE_MS);
   }
 }
 
@@ -2790,7 +2795,7 @@ void drawCalendarInfo(time_t nowUTC) {
 // Screen 5 (case 4) — Torah Quotes
 // REPLACES the honest stub (drawTorahQuotesStub). Real implementation:
 //   - header: this week's parasha
-//   - body: today's quote, in the largest font that fits
+//   - body: today's quote, at one fixed size per language
 //   - footer: the verse it comes from
 // REWRITTEN 2026-12-21: more font sizes, real maqaf / period / ellipsis
 // glyphs, balanced line breaks, and the verse reference. The old day-of-week
@@ -2801,29 +2806,19 @@ struct QuoteFont {
   int above;        // tallest letter above the baseline
   int lineHeight;
 };
-// Largest to smallest. The shaon_quote_* fonts are in shaon_fonts.h.
+// The FIRST size in each list is the page's size, the same every week: every
+// quote in data/torah_quotes.csv fits at it. The rest are only a safety net,
+// so that a much longer quote added later shrinks instead of being cut off.
 static const QuoteFont HEBREW_QUOTE_FONTS[] = {
-  { shaon_quote_58, 46, 55 },
-  { shaon_quote_50, 40, 48 },
-  { shaon_quote_43, 34, 41 },
-  { shaon_quote_38, 30, 36 },
   { shaon_quote_34, 27, 33 },
   { shaon_quote_30, 24, 29 },
-  { shaon_quote_27, 22, 27 },
   { shaon_quote_24, 19, 24 },
-  { shaon_quote_22, 18, 22 },
-  { shaon_quote_20, 16, 20 },
   { shaon_quote_18, 14, 18 },
-  { shaon_quote_16, 13, 16 },
 };
 static const QuoteFont ENGLISH_QUOTE_FONTS[] = {
-  { u8g2_font_helvB24_tf, 25, 33 },
-  { u8g2_font_helvB18_tf, 19, 25 },
-  { u8g2_font_helvB18_tf, 19, 23 },   // same size, tighter, for the longest quotes
   { u8g2_font_helvB14_tf, 14, 20 },
   { u8g2_font_helvB12_tf, 12, 17 },
   { u8g2_font_helvB10_tf, 11, 14 },
-  { u8g2_font_helvB08_tf,  8, 11 },
 };
 #define QUOTE_FONT_COUNT(a) ((int)(sizeof(a) / sizeof((a)[0])))
 
@@ -2924,11 +2919,38 @@ String referenceToHebrew(const String& ref) {
   return out;
 }
 
+// Lays text out in the first font that fits maxWidth x maxHeight. At each
+// size, keeps joined words (אל־תירא) whole if possible. Returns the font's
+// index in fonts[]; if nothing fits, that is the last one.
+int fitQuote(const String& text, const QuoteFont* fonts, int fontCount,
+             int maxWidth, int maxHeight, std::vector<String>& lines) {
+  int fi = 0;
+  bool breakJoined = false, fits = false;
+  for (; fi < fontCount; fi++) {
+    u8g2Fonts.setFont(fonts[fi].font);
+    for (int pass = 0; pass < 2 && !fits; pass++) {
+      breakJoined = (pass == 1);
+      fits = wrapQuote(text, maxWidth, breakJoined, lines) &&
+             (int)lines.size() * fonts[fi].lineHeight <= maxHeight;
+    }
+    if (fits) break;
+  }
+  if (!fits) fi = fontCount - 1;
+
+  // Same number of lines, but as even as possible: no lone word at the end.
+  std::vector<String> tighter;
+  for (int w = maxWidth - 4; w > 40; w -= 4) {
+    if (!wrapQuote(text, w, breakJoined, tighter) || tighter.size() != lines.size()) break;
+    lines = tighter;
+  }
+  return fi;
+}
+
 void drawTorahQuotes(time_t nowUTC) {
-  const int MAX_W = 188;
+  const int MAX_W = 188, ENGLISH_MAX_W = 176;
   display.fillScreen(GxEPD_WHITE);
 
-  // Header: parasha name, stepping down a size for the long ones.
+  // Header: parasha name, a size smaller only if it is too wide.
   String title = languageEnglish ? String("TORAH QUOTES") : String("דברי תורה");
   if (haveTorahParasha) {
     title = languageEnglish ? String(torahParashaName)
@@ -2975,31 +2997,12 @@ void drawTorahQuotes(time_t nowUTC) {
     }
   }
 
-  // Body: the largest font whose wrapped text fits.
+  // Body: one fixed size per language (see the font lists above).
   const int bodyTop = 39;
+  std::vector<String> lines;
   const QuoteFont* fonts = languageEnglish ? ENGLISH_QUOTE_FONTS : HEBREW_QUOTE_FONTS;
   int fontCount = languageEnglish ? QUOTE_FONT_COUNT(ENGLISH_QUOTE_FONTS) : QUOTE_FONT_COUNT(HEBREW_QUOTE_FONTS);
-  std::vector<String> lines;
-  // At each size, keep joined words (אל־תירא) whole if possible.
-  int fi = 0;
-  bool breakJoined = false, fits = false;
-  for (; fi < fontCount; fi++) {
-    u8g2Fonts.setFont(fonts[fi].font);
-    for (int pass = 0; pass < 2 && !fits; pass++) {
-      breakJoined = (pass == 1);
-      fits = wrapQuote(text, MAX_W, breakJoined, lines) &&
-             (int)lines.size() * fonts[fi].lineHeight <= bodyBottom - bodyTop;
-    }
-    if (fits) break;
-  }
-  if (!fits) fi = fontCount - 1;   // nothing fits: smallest, clipped
-
-  // Same number of lines, but as even as possible: no lone word at the end.
-  std::vector<String> tighter;
-  for (int w = MAX_W - 4; w > 40; w -= 4) {
-    if (!wrapQuote(text, w, breakJoined, tighter) || tighter.size() != lines.size()) break;
-    lines = tighter;
-  }
+  int fi = fitQuote(text, fonts, fontCount, languageEnglish ? ENGLISH_MAX_W : MAX_W, bodyBottom - bodyTop, lines);
 
   const QuoteFont& qf = fonts[fi];
   int y = bodyTop + (bodyBottom - bodyTop - (int)lines.size() * qf.lineHeight) / 2 + qf.above;
@@ -3755,6 +3758,43 @@ void drawCurrentScreen(time_t now, const String& heroTime, int battPct, bool syn
   }
 }
 
+// ---- Fetch everything for the current Jewish day (split out 2026-12-21) ----
+// Needs WiFi up and the clock set; turns WiFi off when done.
+// loadPercent drives the bar on the wake-up screen.
+static volatile int loadPercent = 0;
+
+bool fetchDayData() {
+  time_t now; time(&now);
+  int gy, gm, gd;
+  epochToLocalYMD(now, &gy, &gm, &gd);
+  bool okZ = fetchZmanim(gy,gm,gd);
+  if (okZ && now > sunsetEpoch) {
+    // Already past today's sunset: the Jewish day is tomorrow's date. Go
+    // straight there rather than leave it to the rollover to fetch it again.
+    epochToLocalYMD(now + 86400, &gy, &gm, &gd);
+    okZ = fetchZmanim(gy,gm,gd);
+  }
+  loadPercent = 50;
+  bool okD = fetchHebrewDate(gy,gm,gd);
+  loadPercent = 60;
+  fetchOmerDay(gy,gm,gd);
+  loadPercent = 70;
+  fetchNextHoliday(gy,gm,gd,now);
+  moonFrac = calcMoonFraction(gy,gm,gd);
+  loadPercent = 80;
+  fetchWeather();
+  wakesSinceWeatherFetch = 0;
+  loadPercent = 90;
+  fetchTorahQuotesCSV();
+  wifiOff();
+  loadPercent = 100;
+  if (!okZ || !okD) return false;
+  haveData = true;
+  time(&lastSyncEpoch);
+  time(&lastSuccessfulUpdateEpoch);
+  return true;
+}
+
 // ---- NEW 2026-07-13: shared initial data-fetch sequence ----
 // Extracted from the original freshBoot block so the SAME logic can be
 // reused by the new retry-with-backoff mechanism below (see
@@ -3777,34 +3817,12 @@ bool attemptInitialDataFetch() {
   }
   // If NTP doesn't answer but the clock was already set earlier this power
   // cycle, carry on with it: slightly drifted beats no data at all.
-  struct tm ti;
-  bool synced = syncClockFromNtp(30000) || clockIsSynced();
-  if (!synced || !getLocalTime(&ti, 1000)) {
+  if (!syncClockFromNtp(30000) && !clockIsSynced()) {
     Serial.println("attemptInitialDataFetch: NTP sync failed");
     wifiOff();
     return false;
   }
-  Serial.printf("NTP time: %04d-%02d-%02d %02d:%02d:%02d\n",
-    ti.tm_year+1900,ti.tm_mon+1,ti.tm_mday,ti.tm_hour,ti.tm_min,ti.tm_sec);
-  int gy=ti.tm_year+1900, gm=ti.tm_mon+1, gd=ti.tm_mday;
-  bool okZ = fetchZmanim(gy,gm,gd);
-  bool okD = fetchHebrewDate(gy,gm,gd);
-  fetchOmerDay(gy,gm,gd);
-  time_t nowForHoliday; time(&nowForHoliday);
-  fetchNextHoliday(gy,gm,gd,nowForHoliday);
-  fetchWeather();
-  wakesSinceWeatherFetch = 0;
-  moonFrac = calcMoonFraction(gy,gm,gd);
-  Serial.printf("Moon fraction: %.3f\n", moonFrac);
-  fetchTorahQuotesCSV();
-  wifiOff();
-  if (okZ && okD) {
-    haveData = true;
-    time(&lastSyncEpoch);
-    time(&lastSuccessfulUpdateEpoch);
-    return true;
-  }
-  return false;
+  return fetchDayData();
 }
 
 // Set by anything that needs the slower full refresh on the next draw.
@@ -4154,6 +4172,12 @@ void runWeatherUpdate() {
 // hold it.
 RTC_DATA_ATTR bool poweredOff = false;
 
+void drawLoadingBar(int percent) {
+  display.drawRoundRect(40, 174, 120, 12, 5, GxEPD_BLACK);
+  int w = 114 * percent / 100;
+  if (w >= 6) display.fillRoundRect(43, 177, w, 6, 3, GxEPD_BLACK);
+}
+
 void drawPowerScreen(bool awake) {
   display.setFullWindow();
   display.firstPage();
@@ -4163,10 +4187,50 @@ void drawPowerScreen(bool awake) {
                         SHAON_FACE_W, SHAON_FACE_H, GxEPD_BLACK);
     printBilingualCentered(awake ? "שלום" : "לילה טוב", awake ? "Hello" : "Good night",
                            100, languageEnglish ? 157 : 160, shaon_quote_30, u8g2_font_helvB14_tf);
-    printBilingualCentered(awake ? "מתעדכן…" : "להדלקה: לחיצה ארוכה",
-                           awake ? "Updating..." : "Hold any button to wake",
-                           100, languageEnglish ? 183 : 185, shaon_quote_16, u8g2_font_6x12_tf);
+    if (awake) drawLoadingBar(0);
+    else printBilingualCentered("להדלקה: לחיצה ארוכה", "Hold any button to wake",
+                                100, languageEnglish ? 183 : 185, shaon_quote_16, u8g2_font_6x12_tf);
   } while (display.nextPage());
+}
+
+// ---- Loading on power-on (2026-12-21) ----
+// The fetches run in their own task so the bar can redraw (about half a
+// second each time) without holding them up.
+static volatile bool loadDone = false;
+static volatile bool loadOk = false;
+
+static void loadTask(void*) {
+  if (wifiConnect(true)) {     // a button press gives up waiting for WiFi
+    loadPercent = 25;
+    if (syncClockFromNtp(10000) || clockIsSynced()) {
+      loadPercent = 35;
+      loadOk = fetchDayData();
+    }
+  }
+  wifiOff();
+  loadDone = true;
+  vTaskDelete(NULL);
+}
+
+bool loadWithProgressBar() {
+  loadPercent = 5;
+  loadDone = loadOk = false;
+  if (xTaskCreatePinnedToCore(loadTask, "load", 16384, NULL, 1, NULL, 1) != pdPASS) return false;
+  int shown = 0;
+  while (!loadDone || (loadOk && shown < 100)) {
+    int pct = loadPercent;
+    if (pct != shown) {
+      shown = pct;
+      display.setPartialWindow(32, 168, 136, 24);
+      display.firstPage();
+      do {
+        display.fillScreen(GxEPD_WHITE);
+        drawLoadingBar(shown);
+      } while (display.nextPage());
+    }
+    delay(20);
+  }
+  return loadOk;
 }
 
 // Does not return.
@@ -4248,11 +4312,12 @@ void setup(){
   time_t lastSyncBefore = lastSyncEpoch;
 
   if (powerOn) {
-    // The clock has drifted and the day may have changed, so refetch it all.
+    // The clock has drifted and the day may have changed: reload everything.
     drawPowerScreen(true);
     battEstimateEpoch = 0;   // don't charge the time spent off to the battery
     dataFetchRetryCount = 0;
-    if (!attemptInitialDataFetch() && rolloverDue()) haveData = false;  // yesterday's; the retry takes over
+    if (!loadWithProgressBar() && rolloverDue()) haveData = false;  // yesterday's; the retry takes over
+    discardButtonPresses();
     fullRefreshRequested = true;
   }
 
