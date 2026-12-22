@@ -107,8 +107,13 @@ point and open `192.168.4.1/log`.
 ```
 1784820841  timer  rollover=n/a  weather=n/a  retry=skipped(slow)
             syncBefore=…  syncAfter=…  syncFresh=no  clockOk=yes
-            utcOffset=-25200  battPct=69  moonFrac=0.261
+            utcOffset=-25200  clockFix=+1.4s  presses=0  awakeMs=1130
+            battPct=69  moonFrac=0.261
 ```
+
+`clockFix` is how far an NTP sync moved the clock on that wake (`n/a` when no
+sync was due). `presses` and `awakeMs` are the button presses handled and the
+total time awake.
 
 `clockOk` reports whether the RTC actually holds real wall-clock time — a
 `syncFresh=yes` alongside `clockOk=no` means a sync was recorded against an
@@ -120,7 +125,8 @@ unset clock.
 
 First boot, or after moving: Settings → *WiFi* or *Zip* (hold) opens a
 captive portal on the `Shaon-Setup` access point. Enter the network and a
-US zip code; everything else follows from those.
+US zip code; everything else follows from those. There are no built-in WiFi
+credentials: they are stored only on the watch.
 
 ---
 
@@ -146,6 +152,12 @@ Things that cost real debugging time and are easy to trip over again.
 - **`RTC_DATA_ATTR` or it resets.** Deep sleep is a soft reboot of the data
   segment. Plain globals silently revert to their initialisers on every
   timer wake. This has caused at least two real bugs.
+- **The clock drifts between NTP syncs.** It runs on the ESP32's internal
+  oscillator while asleep, so it is re-synced at every sunset rollover and
+  every six hours alongside a weather fetch.
+- **Buttons are latched by interrupt while awake** and the watch won't sleep
+  with one held down: sleep wakes on a LOW pin, so it would wake straight
+  back up and count the same press twice.
 - **`display.init(115200, freshBoot)`** — the two-argument form is required
   for true partial refresh on wake cycles.
 - **`mktime()` drops DST offsets.** Parse ISO8601 UTC offsets directly.
