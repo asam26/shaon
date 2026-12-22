@@ -16,6 +16,7 @@
 #include <LittleFS.h>
 #include "shaon_fonts.h"
 #include "shaon_paleo.h"
+#include "shaon_faces.h"
 
 Preferences prefs;
 
@@ -127,7 +128,8 @@ static bool clockIsSynced() { time_t t; time(&t); return t >= MIN_PLAUSIBLE_EPOC
 // SCREENS 1-6 (currentScreen 0-5):
 //   bottom-left  (MENU) -> TAP: previous screen
 //   bottom-right (DOWN) -> TAP: next screen
-//   top-left     (BACK) -> TAP: force a full refresh. No hold behaviour.
+//   top-left     (BACK) -> TAP: force a full refresh
+//                          HOLD >= POWER_OFF_HOLD_MS: power off
 //   top-right    (UP)   -> TAP: toggle Hebrew/English globally
 //                          HOLD >= SHIVITI_HOLD_MS: open shiviti mode
 //
@@ -164,6 +166,8 @@ static bool clockIsSynced() { time_t t; time(&t); return t >= MIN_PLAUSIBLE_EPOC
 // there is no dead zone where a hesitant 1.5s press does nothing at all.
 #define SETTINGS_HOLD_MS 600
 #define SHIVITI_HOLD_MS  4000
+#define POWER_OFF_HOLD_MS 4000
+#define POWER_ON_HOLD_MS  2000   // any button, while off
 
 #define BTN_PIN_MASK ((1ULL<<MENU_BTN_PIN)|(1ULL<<BACK_BTN_PIN)|(1ULL<<UP_BTN_PIN)|(1ULL<<DOWN_BTN_PIN))
 
@@ -3264,7 +3268,7 @@ void drawSettings() {
   // fix in setup() for the full explanation). Serve Debug Log shifted
   // from rowY[10] to rowY[11] to make room. rowY[] grown from 11 to 12
   // slots to match.
-  int rowY[12];
+  int rowY[13];
   int headerY[5];
   int simY = 44;
   headerY[0] = simY;            simY += 14; rowY[0] = simY;
@@ -3281,6 +3285,7 @@ void drawSettings() {
   headerY[4] = simY;            simY += 14; rowY[9] = simY;   // WiFi
   simY += 13; rowY[10] = simY;                                // Zip (NOW a real cursor stop)
   simY += 13; rowY[11] = simY;                                // Serve Debug Log
+  simY += 13; rowY[12] = simY;                                // Power Off
   // Last Updated display line, directly below Serve Debug Log -- still
   // a passive display-only line (nothing to toggle on a timestamp), so
   // it correctly stays outside the cursor's addressable rows.
@@ -3307,7 +3312,7 @@ void drawSettings() {
   // so the trailing informational lines actually become visible --
   // confirmed this is why "Last Updated" never appeared no matter how
   // far down Settings was scrolled.
-  if (settingsCursor == 11) {
+  if (settingsCursor == 12) {
     scrollOffset = maxScroll;
   }
   if (scrollOffset > maxScroll) scrollOffset = maxScroll;
@@ -3536,6 +3541,21 @@ void drawSettings() {
     }
   }
 
+  // Row 12: Power Off
+  if (visible(rowY[12])) {
+    y = rowY[12] - scrollOffset;
+    bool selected = (settingsCursor == 12);
+    if (selected) display.drawRect(8, y - 9, 184, 12, GxEPD_BLACK);
+    u8g2Fonts.setFont(u8g2_font_5x7_tf);
+    u8g2Fonts.setCursor(12, y);
+    u8g2Fonts.print("Power Off");
+    if (selected) {
+      const char* hint = "HOLD to power off";
+      u8g2Fonts.setCursor(188 - u8g2Fonts.getUTF8Width(hint), y);
+      u8g2Fonts.print(hint);
+    }
+  }
+
   // Last Updated line -- NEW 2026-07-13, replaces the sync
   // freshness/staleness icon that used to appear on Screen 1. Shows the
   // last successful full data sync (fresh boot NTP sync, sunset
@@ -3571,7 +3591,7 @@ void drawSettings() {
   display.drawLine(8, SETTINGS_FOOTER_Y - 9, 192, SETTINGS_FOOTER_Y - 9, GxEPD_BLACK);
   u8g2Fonts.setFont(u8g2_font_5x7_tf);
   u8g2Fonts.setCursor(12, SETTINGS_FOOTER_Y);
-  u8g2Fonts.print("DOWN: move    HOLD: toggle");
+  u8g2Fonts.print("TOP BUTTONS: move   HOLD: select");
 }
 
 // ---- Always-RTL print helpers (2026-08-16) ----
@@ -3789,6 +3809,7 @@ bool attemptInitialDataFetch() {
 
 // Set by anything that needs the slower full refresh on the next draw.
 static bool fullRefreshRequested = false;
+static bool powerOffRequested = false;
 
 // ---- Settings row activation, extracted 2026-08-16 ----
 // Previously inlined inside DOWN's hold branch, which made DOWN the only
@@ -3925,6 +3946,8 @@ void activateSettingsRow() {
       // room for Zip's new real cursor slot at 10.
       startLogServer();
       discardButtonPresses();
+    } else if (settingsCursor == 12) {
+      powerOffRequested = true;
     }
 }
 
@@ -3933,7 +3956,7 @@ void activateSettingsRow() {
 // wake, not only as its first step.
 bool handleButtonPresses() {
   bool any = false;
-  while (buttonPending()) {
+  while (buttonPending() && !powerOffRequested) {
     const uint32_t mySlot = btnTail;
     const ButtonPress& p = btnQueue[mySlot % BTN_QUEUE_SIZE];
     any = true;
@@ -3969,12 +3992,15 @@ bool handleButtonPresses() {
       if (pressWasHold(p, SETTINGS_HOLD_MS)) {
         activateSettingsRow();
       } else {
-        // 12 cursor stops (0-11); +11 is -1 modulo 12.
-        settingsCursor = (settingsCursor + (p.pin == BACK_BTN_PIN ? 11 : 1)) % 12;
+        // 13 cursor stops (0-12); +12 is -1 modulo 13.
+        settingsCursor = (settingsCursor + (p.pin == BACK_BTN_PIN ? 12 : 1)) % 13;
       }
 
     } else if (p.pin == BACK_BTN_PIN) {
-      fullRefreshRequested = true;   // top-left: redraw cleanly
+      // Top-left: tap redraws cleanly, long hold powers off. Not when
+      // top-right is down too: that is the hardware reset combo.
+      if (pressWasHold(p, POWER_OFF_HOLD_MS) && digitalRead(UP_BTN_PIN) == HIGH) powerOffRequested = true;
+      else fullRefreshRequested = true;
 
     } else if (pressWasHold(p, SHIVITI_HOLD_MS)) {
       screenBeforeShiviti = currentScreen;
@@ -4121,10 +4147,76 @@ void runWeatherUpdate() {
   wakesSinceWeatherFetch = 0;
 }
 
+// ---- Power off (2026-12-21) ----
+// The board has no real power switch, so "off" is deep sleep with no minute
+// timer: no drawing, no WiFi, nothing until a button is held for
+// POWER_ON_HOLD_MS. The picture stays up because e-paper needs no power to
+// hold it.
+RTC_DATA_ATTR bool poweredOff = false;
+
+void drawPowerScreen(bool awake) {
+  display.setFullWindow();
+  display.firstPage();
+  do {
+    display.fillScreen(GxEPD_WHITE);
+    display.drawXBitmap(0, 0, awake ? shaon_face_awake : shaon_face_asleep,
+                        SHAON_FACE_W, SHAON_FACE_H, GxEPD_BLACK);
+    printBilingualCentered(awake ? "שלום" : "לילה טוב", awake ? "Hello" : "Good night",
+                           100, languageEnglish ? 157 : 160, shaon_quote_30, u8g2_font_helvB14_tf);
+    printBilingualCentered(awake ? "מתעדכן…" : "להדלקה: לחיצה ארוכה",
+                           awake ? "Updating..." : "Hold any button to wake",
+                           100, languageEnglish ? 183 : 185, shaon_quote_16, u8g2_font_6x12_tf);
+  } while (display.nextPage());
+}
+
+// Does not return.
+void sleepPoweredOff() {
+  // Going to sleep with a button down would wake us straight back up.
+  uint32_t start = millis();
+  uint64_t held;
+  do {
+    held = 0;
+    for (int b = 0; b < 4; b++) {
+      if (digitalRead(BTN_PINS[b]) == LOW) held |= 1ULL << BTN_PINS[b];
+    }
+    delay(10);
+  } while (held && millis() - start < 30000);
+  stuckButtonMask = held;
+  Serial.flush();
+  uint64_t wakeMask = BTN_PIN_MASK & ~stuckButtonMask;
+  if (!wakeMask) wakeMask = BTN_PIN_MASK;   // never leave it with no way back on
+  esp_sleep_enable_ext1_wakeup(wakeMask, ESP_EXT1_WAKEUP_ANY_LOW);
+  esp_deep_sleep_start();
+}
+
+// Does nothing unless power-off was asked for; if it was, does not return.
+void powerOffIfRequested() {
+  if (!powerOffRequested) return;
+  lastBattPct = readBatteryPct();
+  time_t now; time(&now);
+  wakeLogAppend(String(now) + "\tpowerOff\tbattPct=" + String(lastBattPct) + "\tbattMv=" + String(battPinMv));
+  if (currentScreen == 6) currentScreen = 0;   // come back to the time, not to Settings
+  settingsCursor = 0;
+  poweredOff = true;
+  drawPowerScreen(false);
+  display.hibernate();
+  sleepPoweredOff();
+}
+
 void setup(){
   esp_sleep_wakeup_cause_t wake = esp_sleep_get_wakeup_cause();
   bool freshBoot = (wake!=ESP_SLEEP_WAKEUP_TIMER && wake!=ESP_SLEEP_WAKEUP_EXT1);
   beginButtonCapture(wake == ESP_SLEEP_WAKEUP_EXT1 ? esp_sleep_get_ext1_wakeup_status() : 0, freshBoot);
+  // Powered off: only a deliberate hold turns the watch back on.
+  bool powerOn = false;
+  if (freshBoot) poweredOff = false;
+  if (poweredOff) {
+    if (!buttonPending() || !pressWasHold(btnQueue[btnTail % BTN_QUEUE_SIZE], POWER_ON_HOLD_MS)) sleepPoweredOff();
+    poweredOff = false;
+    powerOn = true;
+    discardButtonPresses();
+  }
+
   Serial.begin(115200);
   if (freshBoot) delay(3000);   // lets a USB serial monitor attach
 
@@ -4151,8 +4243,18 @@ void setup(){
   u8g2Fonts.setBackgroundColor(GxEPD_WHITE);
 
   // On a fresh boot, presses wait until settings are loaded and drawn.
-  bool buttonWake = !freshBoot && handleButtonPresses();
+  bool buttonWake = powerOn || (!freshBoot && handleButtonPresses());
+  powerOffIfRequested();
   time_t lastSyncBefore = lastSyncEpoch;
+
+  if (powerOn) {
+    // The clock has drifted and the day may have changed, so refetch it all.
+    drawPowerScreen(true);
+    battEstimateEpoch = 0;   // don't charge the time spent off to the battery
+    dataFetchRetryCount = 0;
+    if (!attemptInitialDataFetch() && rolloverDue()) haveData = false;  // yesterday's; the retry takes over
+    fullRefreshRequested = true;
+  }
 
   if (freshBoot) {
     zmanimMethodMGA = prefs.getBool("mga", false);
@@ -4285,13 +4387,15 @@ void setup(){
   // Answer anything pressed while we were busy, and don't sleep until every
   // button is up (see waitForButtonsUp()).
   while (true) {
-    if (handleButtonPresses()) renderNow(false, BUTTON_DRAW_GHOST_WEIGHT);
+    bool handled = handleButtonPresses();
+    powerOffIfRequested();
+    if (handled) renderNow(false, BUTTON_DRAW_GHOST_WEIGHT);
     else if (waitForButtonsUp()) break;
   }
 
   {
     time_t nowUTC; time(&nowUTC);
-    const char* wakeReason = freshBoot ? "freshBoot" : (wake == ESP_SLEEP_WAKEUP_EXT1 ? "button" : "timer");
+    const char* wakeReason = powerOn ? "powerOn" : freshBoot ? "freshBoot" : (wake == ESP_SLEEP_WAKEUP_EXT1 ? "button" : "timer");
     String line = String(nowUTC) + "\t" + wakeReason +
       "\trollover=" + logRollover +
       "\tweather=" + logWeather +
