@@ -22,15 +22,16 @@ Hebrew dates, holidays, the parasha, weather and a digital shiviti on a
 Cycle with the bottom two buttons. Any of the first six can be switched off
 in Settings; Settings itself is always reachable.
 
-1. **Halachic Digital** — hero time, Hebrew date, sun/moon
-2. **Halachic Analog** — asymmetric halachic dial (Hebrew) or 24-hour
+1. **Digital Watch Face** — halachic time (Hebrew) or wall-clock time
+   (English), Hebrew date, sun/moon
+2. **Analog Watch Face** — asymmetric halachic dial (Hebrew) or 24-hour
    wall-clock dial (English)
 3. **Zmanim List** — dawn through nightfall
 4. **Calendar Info** — Omer count, or next holiday and candle lighting
-5. **Torah Quotes** — a daily quote keyed to the week's parasha
+5. **Torah Quotes** — a quote from the week's parasha, with its reference
 6. **Weather** — current conditions plus a 6-day forecast
 7. **Settings** — language, units, GRA/MGA, screen toggles, WiFi/zip setup,
-   debug log
+   debug log, power off
 
 ### Shiviti mode
 
@@ -50,16 +51,14 @@ dismiss it. There is no idle timeout.
 Hold **top-left for 4 seconds**, or use Settings → *Power Off*. The watch shows
 a sleeping moon and stops updating. Hold **any button for 2 seconds** to turn
 it back on: a waking sun and a loading bar appear while it resyncs the clock
-and reloads the day's data. "Off" is
-deep sleep without the minute timer, since the board has no power switch, so
-the battery still drains very slowly.
+and reloads the day's data. "Off" is deep sleep without the minute timer,
+since the board has no power switch, so the battery still drains very slowly.
 
 ---
 
 ## Buttons
 
-Positions are physical corners. This map has been revised three times;
-this is the current one.
+Positions are physical corners.
 
 **Screens 1–6**
 
@@ -100,6 +99,11 @@ pio run                  # build
 pio run --target upload  # build and flash
 pio device monitor       # serial, 115200
 ```
+
+Uploading needs the watch in upload mode, because it is asleep almost all the
+time and can't be reset over USB: hold BACK + UP (both top buttons) for more
+than 4 seconds, then release **BACK first**, then UP. After the upload, do the
+hard reset from the table above (release **UP first**) to start it.
 
 Native USB-CDC does **not** survive deep sleep on the ESP32-S3, so serial
 is only reliable on the first wake after a reset. For anything beyond that,
@@ -171,9 +175,9 @@ Things that cost real debugging time and are easy to trip over again.
 - **Call `display.hibernate()` before sleeping.** After a partial refresh the
   panel's booster otherwise stays on.
 - **Buttons are sampled every 5ms while awake**, not read by interrupt: one
-  missed release edge made a tap look like a 4-second hold. And the watch won't sleep
-  with one held down: sleep wakes on a LOW pin, so it would wake straight
-  back up and count the same press twice.
+  missed release edge made a tap look like a 4-second hold. The watch also
+  won't sleep with a button held down: sleep wakes on a LOW pin, so it would
+  wake straight back up and count the same press twice.
 - **`display.init(115200, freshBoot)`** — the two-argument form is required
   for true partial refresh on wake cycles.
 - **`mktime()` drops DST offsets.** Parse ISO8601 UTC offsets directly.
@@ -200,9 +204,8 @@ period, maqaf and ellipsis; in the others those characters draw nothing.
 
 `shaon_fonts.h` has mixed provenance. The 42/18/12 sizes came from a
 520-glyph `FrankRuhlLibre-Regular.ttf` and regenerate byte-for-byte with
-`otf2bdf -p N -r 100` + `bdfconv -f 1`. The 10/11/12v2 sizes came from a
-later 451-glyph build and do **not** reproduce from that source.
-Regenerating any of those three needs the matching TTF version.
+`otf2bdf -p N -r 100` + `bdfconv -f 1`, as does 68 with `-b 1`. The 12v2 size
+came from a later 451-glyph build and does **not** reproduce from that source.
 
 ---
 

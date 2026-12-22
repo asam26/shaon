@@ -1,3 +1,7 @@
+// Shaon · שעון -- a Jewish halachic smartwatch for Watchy v3
+// Copyright (C) 2026 Andrew Samuels
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include <Arduino.h>
 #include <GxEPD2_BW.h>
 #include <U8g2_for_Adafruit_GFX.h>
@@ -22,149 +26,66 @@
 Preferences prefs;
 
 // ---- Config ----
-// WiFi credentials, zip code, and location are runtime-mutable, loaded
-// from Preferences (NVS) on fresh boot, with these hardcoded values
-// used only as the very first fallback default before any setup has
-// been done via the WiFi/Location Setup captive portal (see
-// startProvisioning()). The WiFi defaults are deliberately EMPTY: this
-// repo is public, so real credentials must only ever live in NVS.
+// Set through the WiFi/Location setup portal (startProvisioning()), stored in
+// NVS, and loaded on a fresh boot. The WiFi defaults are deliberately EMPTY:
+// this repo is public, so real credentials must only ever live in NVS.
 //
-// BUG FIX 2026-07-13: these five variables were previously PLAIN
-// globals (not RTC_DATA_ATTR). On the ESP32, only RTC_DATA_ATTR
-// variables survive deep sleep -- every other global resets to its
-// compile-time initializer on each wake, since deep sleep is
-// effectively a soft-reboot of the data segment. Since NVS is only
-// re-read into these variables inside the `if (freshBoot)` block in
-// setup(), every ordinary TIMER wake (the vast majority of wakes, once
-// per minute) was silently resetting all five of these back to their
-// hardcoded defaults (WiFi network, empty zip, Palo Alto
-// lat/lon) immediately after the fresh-boot wake that actually
-// loaded the real configured values. This explains two real, confirmed
-// symptoms: (1) the Settings screen showing zip "not set" even though a
-// real zip (94301) was confirmed working in that session's fresh-boot
-// serial log -- the in-memory value had already been wiped by the very
-// next timer-wake; and (2) a more serious latent bug where
-// wifiConnect(), which runs on nearly every wake (not just fresh boot),
-// would have silently reconnected using the HARDCODED fallback WiFi
-// credentials instead of whatever was actually configured via the
-// captive portal, on every wake after the first. This had gone
-// unnoticed only because testing happened to use a network matching
-// the hardcoded default. Fixed by making all five RTC_DATA_ATTR, so
-// they persist correctly across deep sleep between the initial
-// fresh-boot NVS load and every subsequent wake, exactly like every
-// other piece of cached state in this file (sunriseEpoch, heDay,
-// currentScreen, etc).
+// RTC_DATA_ATTR is essential here and for all cached state below: deep sleep
+// resets every plain global to its initial value on each wake.
 //
-// Buffer sizes: 33 bytes for SSID (max 32 chars + null terminator, per
-// the 802.11 SSID length limit), 64 for password (max WPA2 passphrase is
-// 63 chars + null), 8 for a 5-digit US zip + null with a little slack.
+// Sizes: SSID 32 + null, WPA2 passphrase 63 + null, 5-digit US zip.
 RTC_DATA_ATTR char wifiSsid[33] = "";
 RTC_DATA_ATTR char wifiPassword[64] = "";
 RTC_DATA_ATTR char zipCode[8] = "";   // empty = not yet configured, falls back to GEONAMEID
 RTC_DATA_ATTR float currentLatitude = 37.44;
 RTC_DATA_ATTR float currentLongitude = -122.14;
-const char* TZID = "America/Los_Angeles";
-// NTP: these two are now used ONLY for the configTime() call inside
-// attemptInitialDataFetch(), which affects localtime_r()/the TZ env var.
-// They are NO LONGER used for any display-side epoch->local conversion --
-// see localUtcOffsetSec below. time() itself remains true UTC after NTP
-// sync regardless of what's passed here.
+// Only for the configTime() call in syncClockFromNtp(). Displayed times use
+// localUtcOffsetSec instead; time() itself is always true UTC.
 const long GMT_OFFSET_SEC = -8 * 3600;
 const int  DST_OFFSET_SEC = 3600;
 
-// ---- NEW 2026-08-16: live UTC offset, learned from Hebcal ----
-// BUG FIX: every display-side epoch->local conversion in this file used to
-// add the hardcoded GMT_OFFSET_SEC + DST_OFFSET_SEC (a fixed -7h, i.e.
-// Pacific daylight time). That is a compile-time constant, so taking the
-// watch to ANY other timezone silently shifted every displayed wall-clock
-// time -- and, worse, could shift epochToLocalYMD()'s calendar-date
-// extraction across a day boundary near midnight, which is the same class
-// of failure as the 2026-07-14 "halachic time frozen at aleph:aleph"
-// bug, just arriving from a different direction. Confirmed real symptom:
-// a trip to Colorado (MDT, -6) with the zip code updated correctly still
-// rendered every time one hour off.
-//
-// The correct offset is already in the data we fetch. Hebcal's zmanim
-// endpoint returns each time as an ISO8601 string carrying the LOCATION's
-// own UTC offset (verified against Hebcal's published API docs, e.g.
-// "sunrise": "2021-03-23T06:11:00-03:00" for a Sao Paulo geonameid), and
-// parseISOToEpoch() already parses that offset out in order to normalize
-// to UTC -- it simply discarded it afterward. We now capture it into this
-// RTC_DATA_ATTR variable on every successful zmanim fetch, so Hebcal does
-// all the timezone AND daylight-saving arithmetic for us and the firmware
-// never has to know what a DST rule is.
-//
-// Default is -7h (Pacific daylight) purely so the very first render before
-// any successful fetch isn't wildly wrong; it is overwritten by the first
-// fetchZmanim() that returns an offset.
+// ---- Live UTC offset, learned from Hebcal ----
+// Hebcal's zmanim timestamps carry the location's own UTC offset, daylight
+// saving included, so it is captured on every zmanim fetch. That makes travel
+// and DST work without any timezone rules here. The default is only a
+// placeholder until the first fetch.
 RTC_DATA_ATTR long localUtcOffsetSec = -7 * 3600;
 
-// ---- NEW 2026-08-16: clock sanity floor ----
-// Deep sleep preserves the RTC clock, but a power loss or a hard reset
-// (BACK+UP) starts it at 0. Any time() below this floor means NTP has
-// never landed this power cycle, so EVERY epoch-derived value computed
-// from it -- calendar date, moon phase, "last synced" timestamp, battery
-// discharge elapsed time -- is garbage. Several code paths used to trust
-// time() unconditionally; this guard makes "is the clock real?" an
-// explicit, greppable question. See its call sites in setup().
+// ---- Clock sanity floor ----
+// Deep sleep keeps the clock running, but a power loss or hard reset starts it
+// at 0. Any time() below this means NTP has not landed yet, and everything
+// derived from the clock would be garbage.
 #define MIN_PLAUSIBLE_EPOCH 1767225600L   // 2026-01-01T00:00:00Z
 static bool clockIsSynced() { time_t t; time(&t); return t >= MIN_PLAUSIBLE_EPOCH; }
 
-// ---- Button pins and roles (REMAPPED 2026-08-16) ----
-// Physical corner positions, per the original hardware layout:
-//   MENU_BTN_PIN (7) = bottom-left
-//   BACK_BTN_PIN (6) = top-left
-//   UP_BTN_PIN   (0) = top-right
-//   DOWN_BTN_PIN (8) = bottom-right
-//
-// This is the third remap of this project. The previous arrangement put screen
-// cycling on the TOP pair and left the bottom pair doing unrelated jobs, which
-// meant DOWN (bottom-right) was the sole operator of the Settings screen --
-// cursor movement AND row activation both lived there. That made Settings
-// impossible to reach once the bottom pair was reassigned. Splitting the
-// Settings cursor across the two TOP buttons (up/down) fixes that properly
-// rather than carving out an exception: Settings now has a real directional
-// pair, and the bottom pair stays a consistent way out of any screen.
+// ---- Button pins and roles ----
+//   MENU_BTN_PIN (7) = bottom-left      BACK_BTN_PIN (6) = top-left
+//   DOWN_BTN_PIN (8) = bottom-right     UP_BTN_PIN   (0) = top-right
 //
 // SCREENS 1-6 (currentScreen 0-5):
-//   bottom-left  (MENU) -> TAP: previous screen
-//   bottom-right (DOWN) -> TAP: next screen
-//   top-left     (BACK) -> TAP: force a full refresh
-//                          HOLD >= POWER_OFF_HOLD_MS: power off
-//   top-right    (UP)   -> TAP: toggle Hebrew/English globally
-//                          HOLD >= SHIVITI_HOLD_MS: open shiviti mode
+//   bottom-left   tap: previous screen
+//   bottom-right  tap: next screen
+//   top-left      tap: full refresh             hold 4s: power off
+//   top-right     tap: toggle Hebrew/English    hold 4s: open shiviti mode
 //
 // SETTINGS (currentScreen 6):
-//   bottom-left  (MENU) -> TAP: previous screen (leaves Settings)
-//   bottom-right (DOWN) -> TAP: next screen (leaves Settings)
-//   top-left     (BACK) -> TAP: cursor UP    HOLD: activate the selected row
-//   top-right    (UP)   -> TAP: cursor DOWN  HOLD: activate the selected row
-//   Note: the shiviti gesture is NOT available from Settings, since top-right
-//   hold means "activate row" here. Step off Settings first.
+//   bottom-left   tap: previous screen
+//   bottom-right  tap: next screen
+//   top-left      tap: cursor up                hold: activate row
+//   top-right     tap: cursor down              hold: activate row
 //
-// SHIVITI MODE (shivitiMode == true, overrides everything above):
-//   top-left     (BACK) -> previous page
-//   top-right    (UP)   -> next page
-//   bottom-left  (MENU) -> dismiss, return to screenBeforeShiviti
-//   bottom-right (DOWN) -> dismiss, return to screenBeforeShiviti
-//
-// The language toggle moved from a HOLD to a TAP in this remap. That makes it
-// the only button with a persistent side effect (it writes NVS on every
-// press); the other three are all harmless. Worth remembering if accidental
-// toggles become a nuisance in real use.
+// SHIVITI MODE (overrides everything above):
+//   top-left      previous page
+//   top-right     next page
+//   bottom pair   dismiss, back to screenBeforeShiviti
 #define MENU_BTN_PIN 7
 #define BACK_BTN_PIN 6
 #define UP_BTN_PIN   0
 #define DOWN_BTN_PIN 8
-// ---- Hold thresholds (2026-08-16) ----
-// Two different durations on purpose. SETTINGS_HOLD_MS is the existing
-// press-and-select feel on the Settings rows. SHIVITI_HOLD_MS is deliberately
-// long: top-right is also the language toggle, so entering the shiviti has to
-// be unmistakably intentional and impossible to hit by accident.
-//
-// Both are measured by pressWasHold(), which returns as soon as the button is
-// released. That matters: a release before the threshold counts as a TAP, so
-// there is no dead zone where a hesitant 1.5s press does nothing at all.
+// ---- Hold thresholds ----
+// The 4-second holds are long on purpose: both share a button with an everyday
+// tap, so they must be impossible to trigger by accident. A release before the
+// threshold always counts as a tap (see pressWasHold()).
 #define SETTINGS_HOLD_MS 600
 #define SHIVITI_HOLD_MS  4000
 #define POWER_OFF_HOLD_MS 4000
@@ -172,18 +93,14 @@ static bool clockIsSynced() { time_t t; time(&t); return t >= MIN_PLAUSIBLE_EPOC
 
 #define BTN_PIN_MASK ((1ULL<<MENU_BTN_PIN)|(1ULL<<BACK_BTN_PIN)|(1ULL<<UP_BTN_PIN)|(1ULL<<DOWN_BTN_PIN))
 
-// ---- Button capture (2026-12-21) ----
-// Buttons used to be read exactly once per wake, from the EXT1 wake status.
-// Any press that landed while the watch was already awake -- drawing, or on
-// WiFi -- was lost unless it was still held down when the watch slept again.
-// Now all four pins are sampled every BTN_SAMPLE_MS for as long as the watch
-// is awake, and setup() does not sleep until the queue is empty.
+// ---- Button capture ----
+// All four pins are sampled every BTN_SAMPLE_MS for as long as the watch is
+// awake, so presses made while it is drawing or on WiFi are queued, not lost.
+// setup() does not sleep until the queue is empty.
 //
-// Sampled, not interrupt-driven, on purpose. The first version used edge
-// interrupts, and a single missed RELEASE edge left a tap looking like a
-// button still held down -- so four seconds later a language tap opened the
-// shiviti. Sampling reads the real level every time, so it can't get stuck.
-// A change counts once it has held for BTN_STABLE_SAMPLES in a row.
+// Sampled, not interrupt-driven, on purpose: with edge interrupts, one missed
+// release made a tap look like a button still held down. A change counts once
+// it has held for BTN_STABLE_SAMPLES in a row.
 #define BTN_SAMPLE_MS 5
 #define BTN_STABLE_SAMPLES 4
 #define BTN_QUEUE_SIZE 16
@@ -314,24 +231,15 @@ IPAddress SETUP_AP_IP(192, 168, 4, 1);
 #define NUM_SCREENS 7
 RTC_DATA_ATTR int currentScreen = 0;   // survives deep sleep, resets on power loss
 
-// ---- Shiviti mode (2026-08-16) ----
-// A modal overlay, entered by holding top-right for SHIVITI_HOLD_MS from any
-// screen except Settings. Page 0 is the shiviti itself; pages 1..22 are the
-// Hebrew letters, alef..tav. It is NOT part of the currentScreen rotation --
-// it sits on top of whatever screen was showing, and dismissing it returns
-// there, which is why screenBeforeShiviti exists.
-//
-// All three must survive deep sleep: the watch sleeps between every single
-// button press, so a plain global would reset the mode a minute after it was
-// entered. (Same root cause as the 2026-07-13 zip-code bug.)
+// ---- Shiviti mode ----
+// An overlay opened by holding top-right on any screen except Settings. Page 0
+// is the shiviti; pages 1..22 are the Hebrew letters, alef..tav. It is not part
+// of the screen rotation: dismissing it returns to screenBeforeShiviti.
 RTC_DATA_ATTR bool shivitiMode = false;
 RTC_DATA_ATTR int  shivitiIndex = 0;          // 0 = shiviti, 1..22 = alef..tav
 RTC_DATA_ATTR int  screenBeforeShiviti = 0;   // where to return on dismiss
 #define SHIVITI_LAST_PAGE 22
-// 23 pages total: the shiviti itself plus alef..tav. Paging WRAPS in both
-// directions rather than clamping, so top-left from the shiviti lands on tav
-// and walks the alphabet backwards. Clamping made top-left a dead button on
-// page 0, which read as broken.
+// The shiviti plus alef..tav. Paging wraps in both directions.
 #define SHIVITI_PAGE_COUNT (SHIVITI_LAST_PAGE + 1)
 
 // ---- Display / pins ----
@@ -349,19 +257,8 @@ U8G2_FOR_ADAFRUIT_GFX u8g2Fonts;
 
 // ---- Cached data that survives deep sleep ----
 RTC_DATA_ATTR bool   haveData = false;
-// ---- NEW 2026-07-13: fresh-boot data-fetch retry with backoff ----
-// If the very first fresh-boot WiFi connect/NTP-sync/zmanim-fetch
-// sequence fails (confirmed real scenario from a live serial log: "WiFi
-// failed on fresh boot", leaving haveData=false and every data-
-// dependent screen blank until the NEXT sunset rollover, potentially
-// many hours later), this counter drives a retry attempt on ordinary
-// TIMER wakes -- not just at the next rollover. Persists across deep
-// sleep (RTC_DATA_ATTR) since the retry needs to span multiple wake
-// cycles. Reset to 0 whenever a fetch actually succeeds (haveData
-// becomes true), so a LATER failure starts the fast-retry phase fresh
-// rather than staying in slow-backoff mode forever. See the retry logic
-// itself (in setup(), guarded by `if (!haveData)`) for the actual
-// fast/slow backoff schedule.
+// Drives the retry schedule in setup() after a failed fetch. Reset to 0 on
+// success, so the next failure starts again with quick retries.
 RTC_DATA_ATTR int    dataFetchRetryCount = 0;
 RTC_DATA_ATTR time_t sunriseEpoch = 0;
 RTC_DATA_ATTR time_t sunsetEpoch = 0;
@@ -375,42 +272,20 @@ RTC_DATA_ATTR int    omerDay = 0;            // 0 = not currently in the Omer co
 RTC_DATA_ATTR char   heDay[24]   = "";
 RTC_DATA_ATTR char   heMonth[24] = "";
 RTC_DATA_ATTR char   heYear[24]  = "";
-// ---- NEW: numeric Hebrew date fields for English-mode display ----
-// heDay/heMonth/heYear above are gematria strings straight from Hebcal
-// (e.g. "כ״ה"), which cannot be parsed back into a number for Arabic-
-// numeral display. Hebcal's converter endpoint also returns plain
-// numeric hy/hd fields and an English month name (hm) alongside
-// heDateParts -- confirmed via real Hebcal API documentation/examples
-// (e.g. {"hy":5771,"hm":"Iyyar","hd":29,...}). These three fields are
-// fetched and stored separately specifically for English-mode display,
-// so that corner never falls back to showing raw gematria out of
-// context (previously: this corner was Hebrew-only regardless of the
-// language setting, a real bug, not just a missing translation).
+// Hebrew date for English mode: heDay/heMonth/heYear are gematria strings and
+// can't be turned back into digits. Hebcal returns these alongside them.
 RTC_DATA_ATTR int    heDayNum = 0;
 RTC_DATA_ATTR int    heYearNum = 0;
 RTC_DATA_ATTR char   heMonthEn[16] = "";
 RTC_DATA_ATTR float  moonFrac = 0.0;
 RTC_DATA_ATTR time_t lastSyncEpoch = 0;   // when data was last successfully fetched
-// ---- NEW: last successful full data sync, for the Settings "Last
-// Updated" line (2026-07-13). Distinct from lastSyncEpoch in name only
-// for clarity at the call site -- both are set at the same moments
-// (fresh boot NTP sync, and successful sunset rollover). Kept as a
-// separate variable rather than reusing lastSyncEpoch directly so the
-// Settings display logic reads clearly as "what it shows", independent
-// of lastSyncEpoch's other use in the syncFresh staleness check.
+// When data last loaded successfully, for Settings > Last Updated.
 RTC_DATA_ATTR time_t lastSuccessfulUpdateEpoch = 0;
 RTC_DATA_ATTR int    wakesSinceFullRefresh = 0;  // for periodic full-refresh to clear ghosting
 
 // ---- Screen 4: next-holiday countdown (used when omerDay == 0) ----
 RTC_DATA_ATTR char   nextHolidayHebrew[48] = "";
-// ---- NEW: English holiday name, straight from Hebcal's own "title"
-// field on the same holiday item as "hebrew" -- e.g. {"title":"Shavuot
-// II","hebrew":"שבועות ב׳",...}. Confirmed via real Hebcal API
-// documentation that holiday items always carry both fields together,
-// so no separate lookup table or extra fetch is needed -- this was
-// simpler than the originally-considered Hebrew-name-to-English lookup
-// table approach, which would have needed ongoing maintenance to cover
-// every holiday variant Hebcal can return.
+// English holiday name, from Hebcal's "title" field on the same item.
 RTC_DATA_ATTR char   nextHolidayEn[48] = "";
 RTC_DATA_ATTR int    nextHolidayY = 0, nextHolidayM = 0, nextHolidayD = 0; // Gregorian date, midnight UTC basis
 RTC_DATA_ATTR bool   haveNextHoliday = false;
@@ -418,16 +293,10 @@ RTC_DATA_ATTR time_t nextCandleEpoch = 0;   // true UTC — next candle-lighting
 RTC_DATA_ATTR bool   haveNextCandle = false;
 RTC_DATA_ATTR char   nextCandleMemo[48] = "";
 
-// ---- Screen 4 (Torah Quotes): this week's parasha ----
-// Fetched alongside the holiday/candle lookup in fetchNextHoliday(),
-// reusing the same network round-trip and 120-day query window rather
-// than a separate fetch. Stores whatever bare name Hebcal's own "title"
-// field returns for the category=="parashat" item (e.g. "Bereshit",
-// "Vayakhel-Pekudei"), with the "Parashat " prefix stripped -- this is
-// deliberately NOT split/recombined in firmware; the CSV data file is
-// expected to carry row-sets for every combined AND split variant a
-// given parsha pair can take across different Hebrew years, so whatever
-// string Hebcal returns is used as the lookup key verbatim.
+// ---- Screen 5 (Torah Quotes): this week's parasha ----
+// Hebcal's own name without the "Parashat " prefix (e.g. "Bereshit",
+// "Vayakhel-Pekudei"), used as-is to look up data/torah_quotes.csv. That file
+// therefore needs rows for both the combined and the separate portions.
 RTC_DATA_ATTR char   torahParashaName[32] = "";
 RTC_DATA_ATTR bool   haveTorahParasha = false;
 
@@ -439,11 +308,8 @@ RTC_DATA_ATTR float  weatherWindSpeed = 0;
 RTC_DATA_ATTR int    weatherWindDir = 0;     // degrees, 0-359
 RTC_DATA_ATTR bool   haveWeather = false;
 RTC_DATA_ATTR int    wakesSinceWeatherFetch = 999; // force a fetch on first real wake
-// ---- NEW 2026-07-14: city name for the Weather screen, resolved from ----
-// zipCode via zippopotam.us (US only, no API key). Piggybacks on the
-// same WiFi connection as fetchWeather(), same fetch-then-replace
-// semantics as the Torah Quotes CSV: a failed lookup keeps whatever
-// city name was last successfully resolved rather than blanking it.
+// City name for the Weather screen, looked up from the zip code (US only). A
+// failed lookup keeps the previous name.
 RTC_DATA_ATTR char   cityName[32] = "";
 RTC_DATA_ATTR bool   haveCityName = false;
 #define FORECAST_DAYS 6
@@ -457,7 +323,7 @@ RTC_DATA_ATTR bool zmanimMethodMGA = false;   // false = GRA (default), true = M
 RTC_DATA_ATTR bool tempFahrenheit = true;     // false = Celsius
 RTC_DATA_ATTR bool languageEnglish = false;   // false = Hebrew/gematria (default), true = English/Arabic numerals
 RTC_DATA_ATTR bool screenEnabled[6] = {true, true, true, true, true, true}; // indices 0-5 (Settings itself, index 6, is always on)
-RTC_DATA_ATTR int  settingsCursor = 0;        // 0=language, 1=temp unit, 2=GRA/MGA, 3-8=screenEnabled[0..5], 9=WiFi Setup, 10=Zip (NEW 2026-07-13: own real cursor stop, was previously unaddressable), 11=Serve Debug Log
+RTC_DATA_ATTR int  settingsCursor = 0;        // 0=language, 1=temp unit, 2=GRA/MGA, 3-8=screenEnabled[0..5], 9=WiFi, 10=Zip, 11=Serve Debug Log, 12=Power Off
 
 // ---- Battery / charge pins (Watchy v3) ----
 #define BATT_ADC_PIN 9
@@ -475,7 +341,7 @@ bool battUsb = false;
 
 bool isDaytime = true;
 
-// ---- Persistent wake log (2026-07-12) ----
+// ---- Persistent wake log ----
 #define LOG_FILE_PATH "/shaon_wake_log.txt"
 #define LOG_MAX_BYTES (200 * 1024)
 bool littleFsReady = false;
@@ -504,26 +370,9 @@ void wakeLogAppend(const String& line) {
     size_t sz = check.size();
     if (sz > LOG_MAX_BYTES) {
       check.close();
-      // BUG FIX 2026-08-16: the previous implementation slurped the ENTIRE
-      // log file into an Arduino String (up to LOG_MAX_BYTES = 200KB) and
-      // then took a ~100KB substring of it -- roughly 300KB of heap live at
-      // once, which the ESP32-S3 will not reliably hand out. Arduino's
-      // String silently TRUNCATES on a failed allocation rather than
-      // throwing, so the whole-file read could come back short, and the
-      // subsequent newline-seek + substring would then cut at an arbitrary
-      // byte offset instead of a record boundary. Confirmed symptom: a real
-      // captured log contained the spliced line
-      //   "...battPct=14860\ttimer\trollover=n/a..."
-      // i.e. one record's battPct field running straight into the next
-      // record's timestamp, with no newline between them. That corruption
-      // makes chronology unreconstructable -- exactly the thing the log
-      // exists to provide.
-      //
-      // Fixed by streaming: seek to the halfway point, discard whatever
-      // partial line we landed in the middle of, then copy the remaining
-      // COMPLETE lines one at a time into a temp file and swap it in. Peak
-      // memory is one line rather than the whole file, and the cut can only
-      // ever land on a record boundary by construction.
+      // Trim to the newer half by streaming complete lines through a temp file.
+      // Reading the whole log into a String needs more heap than there is, and
+      // Arduino's String truncates silently when an allocation fails.
       const char* logTmpPath = "/shaon_wake_log.tmp";
       File src = LittleFS.open(LOG_FILE_PATH, FILE_READ);
       File dst = LittleFS.open(logTmpPath, FILE_WRITE);
@@ -553,31 +402,14 @@ void wakeLogAppend(const String& line) {
   }
 }
 
-// ---- Torah Quotes CSV cache (2026-07-13) ----
-// Fetched from a stable, documented GitHub raw-content URL rather than
-// a live Google Sheets export -- avoids depending on Google's
-// undocumented export-endpoint behavior (redirect-following, auth
-// requirements that could change) and avoids writing a new CSV-parsing
-// layer against an unstable source. Andrew edits the source Google
-// Sheet, periodically exports to CSV, and commits it into the repo at
-// data/torah_quotes.csv; this fetch just pulls that committed file.
+// ---- Torah Quotes CSV cache ----
+// Downloaded from data/torah_quotes.csv in this repo.
 #define TORAH_CSV_PATH "/torah_quotes.csv"
 #define TORAH_CSV_URL "https://raw.githubusercontent.com/asam26/shaon/main/data/torah_quotes.csv"
 
-// ---- BUG FIX 2026-07-14: strip Unicode curly quotes Hebcal sends in ----
-// English holiday titles (e.g. "Tisha B\u2019Av" using U+2019, the
-// right single quotation mark, 3-byte UTF-8 sequence 0xE2 0x80 0x99 --
-// confirmed this is what Hebcal's own site uses for this and similar
-// names, not a plain ASCII apostrophe). u8g2Fonts.print() correctly
-// UTF-8-decodes that 3-byte sequence into one codepoint, but the stock
-// English fonts used for holiday names (the "_tf" family) only cover
-// Basic Latin (0x20-0x7E) -- U+2019 falls outside that range, so u8g2
-// silently draws nothing for it, which is why the apostrophe in names
-// like "Tisha B'Av" was disappearing entirely rather than rendering as
-// a box or being visibly wrong. Fix: normalize both curly-quote
-// variants (U+2018 left, U+2019 right) down to a plain ASCII "'" right
-// after fetching, in place, on any Hebcal English text field that might
-// contain one.
+// Hebcal's English titles use curly apostrophes (Tisha B’Av). The stock u8g2
+// fonts have no glyph for those and would silently drop them, so turn them
+// into plain ones, in place.
 void normalizeApostrophes(char* s) {
   char* src = s; char* dst = s;
   while (*src) {
@@ -645,21 +477,6 @@ void printBilingualRight(const char* heText, const char* enText, int rx, int y,
     printHebrewRight(heText, rx, y);
   }
 }
-// ---- NEW: bilingual left-anchored helper ----
-// Mirrors printBilingualRight, but left-anchored -- needed for several
-// of this session's fixes (Weather's humidity/wind/forecast labels,
-// Settings' section headers and row labels) where the existing
-// left-anchored layout needs a language branch that didn't exist before.
-void printBilingualLeft(const char* heText, const char* enText, int lx, int y,
-                         const uint8_t* heFont, const uint8_t* enFont) {
-  if (languageEnglish) {
-    u8g2Fonts.setFont(enFont);
-    u8g2Fonts.setCursor(lx, y); u8g2Fonts.print(enText);
-  } else {
-    u8g2Fonts.setFont(heFont);
-    printHebrewLeft(heText, lx, y);
-  }
-}
 
 // ---- Hebrew numeral conversion (for the halachic time display) ----
 String hebrewNumeral(int n) {
@@ -676,71 +493,22 @@ String hebrewNumeral(int n) {
 
 // ---- Wall-clock formatting for Screen 3 (Zmanim List) ----
 void epochToLocalHM(time_t trueUtcEpoch, int *outHour, int *outMin) {
-  // MODIFIED 2026-08-16: localUtcOffsetSec (learned live from Hebcal)
-  // replaces the hardcoded GMT_OFFSET_SEC + DST_OFFSET_SEC pair.
   time_t shifted = trueUtcEpoch + localUtcOffsetSec;
   struct tm tmv; gmtime_r(&shifted, &tmv);
   *outHour = tmv.tm_hour;
   *outMin  = tmv.tm_min;
 }
-// ---- BUG FIX 2026-07-14: local-calendar-date helper that does NOT ----
-// depend on localtime_r()/the system TZ. root cause of the "halachic
-// time frozen at aleph:aleph all night" bug: configTime() (which sets
-// the TZ used by localtime_r) is only ever called inside
-// attemptInitialDataFetch() -- i.e. only on fresh boot or a !haveData
-// retry. On an ORDINARY sunset-rollover wake (haveData already true,
-// the normal nightly case), no configTime() call has happened yet this
-// boot cycle, because deep sleep resets all normal RAM (including the
-// TZ env var) and only RTC_DATA_ATTR survives. So localtime_r(&tomorrow,
-// &tt) at the rollover block was computing "tomorrow"'s calendar date
-// against an unconfigured (effectively UTC) offset instead of true
-// local time -- during evening hours in a negative-UTC-offset timezone,
-// this can select a calendar date a day too far ahead, so fetchZmanim()
-// fetched a sunrise ~24h farther in the future than the real one.
-// computeHalachicTime()'s night-branch elapsed calc (nightLen -
-// (sunriseEpoch - now)) then stays negative and clamps to 0 for the
-// entire real night, rendering as hour 1 / minute 0 (aleph:aleph) the
-// whole time -- exactly matching the reported symptom. English mode is
-// unaffected because epochToWallClockTime()/epochToLocalHM() above
-// already use this same manual-shift + gmtime_r approach and never
-// touch localtime_r at all.
-// Fix: reuse the same manual GMT_OFFSET_SEC+DST_OFFSET_SEC shift +
-// gmtime_r() pattern (already proven reliable elsewhere in this file)
-// for calendar-date extraction too, so it no longer depends on
-// configTime() having been called this boot cycle.
+// Local calendar date of an epoch. Deliberately avoids localtime_r(): the
+// timezone it relies on is set by configTime() and lost in deep sleep, and a
+// wrong date here fetches zmanim for the wrong day.
 void epochToLocalYMD(time_t trueUtcEpoch, int *outY, int *outM, int *outD) {
-  // MODIFIED 2026-08-16: localUtcOffsetSec (learned live from Hebcal)
-  // replaces the hardcoded GMT_OFFSET_SEC + DST_OFFSET_SEC pair. This one
-  // matters most: it extracts a CALENDAR DATE, so a wrong offset can push
-  // the result across a day boundary near midnight and send fetchZmanim()
-  // after the wrong day entirely.
   time_t shifted = trueUtcEpoch + localUtcOffsetSec;
   struct tm tmv; gmtime_r(&shifted, &tmv);
   *outY = tmv.tm_year + 1900;
   *outM = tmv.tm_mon + 1;
   *outD = tmv.tm_mday;
 }
-String formatWallClockHebrew(time_t trueUtcEpoch) {
-  if (trueUtcEpoch <= 0) return "—";
-  int h, m; epochToLocalHM(trueUtcEpoch, &h, &m);
-  return hebrewNumeral(h) + ":" + (m == 0 ? String("א") : hebrewNumeral(m));
-}
-// ---- NEW: plain-digit wall-clock time formatter (2026-07-13) ----
-// Companion to formatWallClockHebrew() above, for English mode. Reuses
-// the same epochToLocalHM() extraction; returns 12-HOUR "H:MM" notation
-// (no AM/PM suffix shown on screen, matching Andrew's examples of
-// "3:14" and "8:10" rather than "3:14 PM"/"8:10 PM") with plain Arabic
-// digits and a zero-padded minute field. Added because Andrew asked for
-// English mode across several screens (Screen 1 hero time, Screen 2
-// wall-clock dial, Zmanim List, candle lighting) to show ordinary
-// wall-clock time instead of halachic-hour notation, while Hebrew mode
-// keeps the halachic convention on those same screens.
-//
-// BUG FIX 2026-07-13: this originally returned 24-HOUR (military) time
-// (e.g. "20:10" for 8:10 PM) -- confirmed wrong per Andrew's explicit
-// feedback ("it should say 8:10 instead of 20:10"). Fixed with a real,
-// verified 24->12 hour conversion: hour 0 (midnight) displays as 12;
-// hours 1-12 display unchanged; hours 13-23 subtract 12.
+// 12-hour "H:MM", no AM/PM, for English mode.
 String epochToWallClockTime(time_t trueUtcEpoch) {
   if (trueUtcEpoch <= 0) return "—";
   int h24, m; epochToLocalHM(trueUtcEpoch, &h24, &m);
@@ -769,15 +537,13 @@ bool wifiConnect(bool abortOnButton = false) {
 }
 void wifiOff(){ WiFi.disconnect(true); WiFi.mode(WIFI_OFF); }
 
-// ---- NTP (2026-12-21) ----
+// ---- NTP ----
 // Between syncs the clock runs on the ESP32's internal oscillator, which
-// drifts. It used to be corrected only on a fresh boot or after a failed
-// fetch, so a healthy watch could go weeks without a sync, and every
-// halachic time drifted with it. Now it is re-synced at each sunset rollover
-// and alongside a weather fetch once NTP_MAX_AGE_SECONDS has passed.
+// drifts, and halachic times drift with it. It is re-synced at each sunset
+// rollover, and alongside a weather fetch once NTP_MAX_AGE_SECONDS has passed.
 //
-// Success means an NTP reply actually arrived. Checking the year, as before,
-// passes instantly whenever the clock was already roughly right.
+// Success means an NTP reply actually arrived; checking for a sensible year
+// would pass at once whenever the clock was already roughly right.
 #define NTP_MAX_AGE_SECONDS (6 * 3600)
 RTC_DATA_ATTR time_t lastNtpEpoch = 0;
 static volatile bool ntpReplyArrived = false;
@@ -1008,14 +774,9 @@ void startLogServer() {
   Serial.printf("Debug log server: window elapsed, served %d time(s) total\n", logFetchCount);
 }
 
-// ---- NEW: fetch the Torah Quotes CSV from GitHub (2026-07-13) ----
-// Called once per successful sunset rollover (see setup()), reusing the
-// WiFi connection already open at that point -- no new trigger
-// mechanism needed, since the rollover already fires once per Jewish
-// calendar day. Overwrites the LittleFS cache ONLY on a successful
-// fetch; a failed fetch leaves the previous day's cached copy in place
-// (fetch-then-replace, never delete-then-fetch), so a network blip
-// costs at most one stale day of quotes rather than none at all.
+// ---- Fetch the Torah Quotes CSV ----
+// Needs WiFi up. Replaces the cached copy only after a complete download, so a
+// failure keeps the old one.
 bool fetchTorahQuotesCSV() {
   ensureLittleFsMounted();
   if (!littleFsReady) {
@@ -1070,32 +831,9 @@ bool fetchTorahQuotesCSV() {
   return true;
 }
 
-// ---- NEW: look up today's quote from the cached CSV (2026-07-13) ----
-// Streams the file line-by-line from LittleFS rather than buffering the
-// whole file into a String -- keeps peak RAM usage to roughly one
-// line's width regardless of total file size (hundreds of rows once
-// fully populated). Schema: semicolon-delimited (not comma), chosen
-// specifically so quote text can contain literal commas without needing
-// any quote-escaping logic -- see field order below.
-//   ParshaName;Day;ParshaHebrew;AliyahRange;QuoteHebrew;QuoteEnglish;Location
-// Only ParshaName, Day, QuoteHebrew, QuoteEnglish are read at runtime;
-// ParshaHebrew/AliyahRange exist purely as human-editing aids in the
-// source file and are skipped here.
-// ---- NEW: Hebrew parasha name lookup table (2026-07-13) ----
-// torahParashaName (fetched in fetchNextHoliday()) is deliberately the
-// BARE ENGLISH name Hebcal itself returns (e.g. "Devarim"), since that
-// string is also the CSV lookup key -- it was never meant to double as
-// a Hebrew display string. This table provides the actual Hebrew name
-// for display purposes on the Torah Quotes header and the Calendar
-// Info candle-lighting occasion line, both of which previously showed
-// the English name even in Hebrew mode (a real gap, not a stylistic
-// choice -- flagged explicitly in this file's own prior comments).
-// All 61 entries (47 single parshas + one row-set for each of the 7
-// variable-combination pairs, both combined AND split forms) are
-// copied directly from the already-validated data/torah_quotes.csv
-// template used for the Torah Quotes feature, so the Hebrew spellings
-// here are guaranteed consistent with that file rather than retyped
-// independently.
+// ---- Hebrew parasha names ----
+// Keyed by Hebcal's English name, which is also the key in torah_quotes.csv.
+// Covers the 54 portions plus the 7 combined ones.
 struct ParshaNamePair { const char* en; const char* he; };
 static const ParshaNamePair PARSHA_NAME_TABLE[] = {
   {"Bereshit", "בְּרֵאשִׁית"},
@@ -1162,12 +900,7 @@ static const ParshaNamePair PARSHA_NAME_TABLE[] = {
 };
 static const int PARSHA_NAME_TABLE_SIZE = sizeof(PARSHA_NAME_TABLE) / sizeof(PARSHA_NAME_TABLE[0]);
 
-// Looks up the Hebrew name for a given bare English parasha name (e.g.
-// "Devarim" -> "דְּבָרִים"). Returns the English name unchanged if not
-// found in the table -- an honest fallback rather than showing nothing,
-// in case Hebcal ever returns a name variant not yet in this table
-// (e.g. an edge case not caught by the two years of live data checked
-// when this table was built).
+// Hebrew name for an English parasha name; unknown names come back unchanged.
 String parshaNameToHebrew(const String& enName) {
   for (int i = 0; i < PARSHA_NAME_TABLE_SIZE; i++) {
     if (enName == PARSHA_NAME_TABLE[i].en) {
@@ -1196,11 +929,9 @@ bool findTodayQuote(const String& parshaName, int day, String& outHe, String& ou
     if (line.length() == 0) continue;
     if (!skippedHeader) { skippedHeader = true; continue; }
 
-    // Split on ';', except inside "..." -- a quote that itself contains a
-    // semicolon is exported wrapped in double quotes, and used to be cut off
-    // at that semicolon. Doubled quotes inside a quoted field mean one quote.
-    // fields[0]=ParshaName, [1]=Day, [4]=QuoteHebrew, [5]=QuoteEnglish,
-    // [6]=Location (verse reference; optional, absent in older files)
+    // Fields: ParshaName;Day;ParshaHebrew;AliyahRange;QuoteHebrew;QuoteEnglish;
+    // Location. Split on ';' except inside "...", which wraps any quote that
+    // contains a semicolon; "" inside a quoted field means one quote mark.
     String fields[7];
     int fieldNum = 1;
     bool inQuotes = false;
@@ -1230,25 +961,20 @@ bool findTodayQuote(const String& parshaName, int day, String& outHe, String& ou
   return false;
 }
 
-// ---- NEW: today's day-of-week, 1(Sun)-7(Sat) (2026-07-13) ----
-// Reuses the exact days-since-epoch mod-7 pattern already established
-// in fetchWeather()'s forecastWeekday[] computation, just shifted by +1
-// to match this screen's 1-7 convention instead of that function's 0-6.
-// MODIFIED 2026-12-21: follows the JEWISH day, in local time. It used to take
-// the weekday straight from UTC, which rolled over at 4pm in California
-// rather than at sunset. sunsetEpoch is always the sunset that ENDS the
-// current Jewish day, so its local date gives the right weekday.
+// Day of the week, 1=Sunday .. 7=Shabbat, following the JEWISH day in local
+// time. sunsetEpoch is always the sunset that ENDS the current Jewish day, so
+// its local date gives the right weekday.
 int computeTodayDayOfWeek(time_t nowUTC) {
   time_t dayEnd = (haveData && nowUTC <= sunsetEpoch) ? sunsetEpoch : nowUTC;
   long localDays = (long)((dayEnd + localUtcOffsetSec) / 86400L);
   return (int)((localDays + 4) % 7) + 1; // 1970-01-01 was a Thursday; 1=Sunday .. 7=Shabbat
 }
 
-// ---- Battery (rewritten 2026-12-21) ----
+// ---- Battery ----
 // The battery reaches BATT_ADC_PIN through a divider: Vbat = pin * 460/360
 // (sqfmi/Watchy, src/Watchy.h, for this board). The ESP32-S3 can't measure
 // more than ~3.1V on a pin, so anything above ~3.95V reads as the same
-// clipped number. That is why every July reading was exactly 3114mV.
+// clipped number, about 3114mV.
 //
 //   Below the ceiling: use the measured voltage.
 //   Above it (roughly the top 30%): count down from the last known level.
@@ -1256,8 +982,7 @@ int computeTodayDayOfWeek(time_t nowUTC) {
 //     Voltage reads high while charging, so there it is only an upper limit.
 //
 // The two rates are assumptions. They only matter in the top 30% and while
-// charging; the measured voltage takes over below that. battMv in the wake
-// log is there to check all of this against a real discharge.
+// charging; the measured voltage takes over below that.
 #define BATT_DIVIDER (460.0f / 360.0f)
 #define BATT_PIN_CEILING_MV 3080
 #define BATT_CEILING_PCT 68.0f           // level at which the pin clips
@@ -1349,13 +1074,9 @@ static time_t utcTmToEpoch(int y, int mo, int d, int h, int mi, int s) {
 // can never collide with a legitimate value.
 #define ISO_OFFSET_UNKNOWN 2147483647L
 
-// MODIFIED 2026-08-16: optional outOffsetSec out-parameter. The offset was
-// always being parsed here (it has to be, in order to normalize the
-// timestamp to true UTC) -- it was just discarded once used. Reporting it
-// lets fetchZmanim() learn the location's real UTC offset from Hebcal
-// instead of relying on the hardcoded Pacific constants. Passing nullptr
-// (the default) preserves the original behavior exactly, so none of the
-// existing call sites needed to change.
+// ISO8601 with offset -> true UTC epoch. Parses the offset itself because
+// mktime() drops daylight-saving offsets. outOffsetSec, if given, receives the
+// timestamp's own UTC offset.
 time_t parseISOToEpoch(const char* iso, long* outOffsetSec = nullptr) {
   int y,mo,d,h,mi,s;
   char offSign = '+'; int offH = 0, offM = 0;
@@ -1385,10 +1106,6 @@ float calcMoonFraction(int year, int month, int day) {
   double frac = newMoons - floor(newMoons);
   if (frac < 0) frac += 1.0;
   return (float)frac;
-}
-
-float moonIllumination(float frac) {
-  return (float)((1.0 - cos(frac * 2.0 * M_PI)) / 2.0);
 }
 
 #define GEONAMEID 5380748
@@ -1433,13 +1150,8 @@ bool fetchZmanim(int gy,int gm,int gd) {
   const char* sr = doc["times"]["sunrise"];
   const char* ss = doc["times"]["sunset"];
   if (!sr || !ss){ Serial.println("Zmanim missing sunrise/sunset"); return false; }
-  // NEW 2026-08-16: learn the location's true UTC offset (including
-  // whatever DST rule applies on this date) from Hebcal's own timestamp,
-  // rather than trusting the hardcoded Pacific constants. See
-  // localUtcOffsetSec's declaration at the top of this file for the full
-  // rationale. Only overwrite when an offset was actually present, so a
-  // malformed/offset-less response leaves the last known-good value in
-  // place rather than snapping the display to UTC.
+  // Learn the location's UTC offset; keep the last good one if this response
+  // carries none.
   long isoOffset = ISO_OFFSET_UNKNOWN;
   sunriseEpoch = parseISOToEpoch(sr, &isoOffset);
   sunsetEpoch  = parseISOToEpoch(ss);
@@ -1513,14 +1225,8 @@ bool fetchOmerDay(int gy,int gm,int gd) {
   return true;
 }
 
-// ---- Fetch the next upcoming Jewish holiday AND this week's parasha ----
-// (Screen 4 holiday countdown, and Screen 4/Torah Quotes parasha name)
-// MODIFIED 2026-07-13: now also captures category=="parashat" items in
-// the same response, reusing this existing 120-day-window fetch rather
-// than a separate network round-trip. Also now captures "title" on
-// holiday items (English name, e.g. "Shavuot I") alongside "hebrew" --
-// previously only "hebrew" was fetched, leaving the holiday name
-// Hebrew-only even in English display mode.
+// ---- Next holiday, next candle lighting and this week's parasha ----
+// All from one Hebcal response covering the next 120 days.
 bool fetchNextHoliday(int gy,int gm,int gd, time_t nowUTC) {
   time_t startEpoch = utcTmToEpoch(gy,gm,gd,0,0,0);
   time_t endEpochT   = startEpoch + 120L*86400L;
@@ -1554,12 +1260,8 @@ bool fetchNextHoliday(int gy,int gm,int gd, time_t nowUTC) {
   haveNextHoliday = false;
   haveNextCandle = false;
   haveTorahParasha = false;
-  // Strict 6-day (not 7-day) forward bound for the parasha window --
-  // if today IS the Shabbat this parasha is read on, a 7-day window
-  // would ALSO include next Saturday's parasha item, relying on
-  // response ordering + the haveTorahParasha first-match guard to pick
-  // the right one. A 6-day bound removes that ambiguity outright: it
-  // can only ever contain the current week's single Shabbat.
+  // 6 days, not 7: on Shabbat itself a 7-day window would also catch next
+  // week's parasha.
   time_t parashaWindowEnd = startEpoch + 6L*86400L;
 
   JsonArray items = doc["items"].as<JsonArray>();
@@ -1634,13 +1336,9 @@ int daysUntilNextHoliday(time_t nowUTC) {
   return (int)ceil(diffDays);
 }
 
-// ---- NEW 2026-07-14: resolve zip -> city/state via zippopotam.us ----
-// (US only, free, no API key). Called from fetchWeather() below, right
-// after a successful weather fetch, reusing that same WiFi connection.
-// Only runs when a zip code is actually configured -- there's no
-// equivalent free reverse-lookup wired up for the GEONAMEID fallback
-// path, so that case just leaves cityName blank and the Weather screen
-// simply omits the city line (see drawWeather()).
+// Zip -> city name via zippopotam.us (US only, no API key). Called from
+// fetchWeather() while WiFi is up; without a zip the Weather screen simply
+// leaves the city line out.
 bool fetchCityName() {
   if (zipCode[0] == '\0') return false;
   HTTPClient http; char url[64];
@@ -1747,14 +1445,7 @@ WeatherIconCat weatherCodeToIcon(int code) {
   return ICON_RAIN;
 }
 
-// ---- Fetch Hebcal Hebrew date parts ----
-// MODIFIED 2026-07-13: now also fetches plain numeric hy/hd fields and
-// the English month name (hm) alongside heDateParts -- confirmed via
-// real Hebcal API documentation that the converter endpoint returns
-// these fields natively (e.g. {"hy":5771,"hm":"Iyyar","hd":29,...}).
-// Needed for English-mode display of the date corner on Screen 1/Zmanim
-// List, which previously always showed raw Hebrew gematria regardless
-// of the language setting.
+// ---- Hebrew date, as gematria and as numbers ----
 bool fetchHebrewDate(int gy,int gm,int gd) {
   HTTPClient http; char url[224];
   snprintf(url,sizeof(url),
@@ -1796,19 +1487,9 @@ bool fetchHebrewDate(int gy,int gm,int gd) {
   return true;
 }
 
-// ---- Compute current halachic time string (GRA method) ----
-// ---- Halachic time, 1-indexed convention (REVERTED 2026-07-13) ----
-// CONVENTION CHANGE 2026-07-13 (reverted back): Andrew tried the
-// 0-indexed "sunrise = 0:00" convention earlier this session, then
-// asked to switch back to the traditional 1-indexed convention
-// (sunrise = hour 1, represented by aleph in Hebrew), since it makes
-// displaying these times in Hebrew simpler and matches how halachic
-// sources actually describe these hours ("hour 1," "hour 3," etc.).
-// This function is now Hebrew-mode-focused: English mode no longer
-// calls this function for display at all (Screen 1 and the Zmanim List
-// now show ordinary wall-clock time in English mode -- see
-// epochToWallClockTime() below), so the explicit-"0"-in-English-mode
-// branch from the 0-indexed version is no longer needed here.
+// ---- Current halachic time (GRA) ----
+// Hours are 1-indexed: sunrise starts hour 1 (alef). Hebrew mode only; English
+// mode shows wall-clock time.
 String computeHalachicTime(time_t now) {
   if (sunsetEpoch <= sunriseEpoch) return "—";
 
@@ -1845,44 +1526,7 @@ String computeHalachicTime(time_t now) {
 }
 
 // ---- Rendering ----
-void drawSyncIndicator(int cx, int cy, bool fresh){
-  int r = 7;
-  for (int half = 0; half < 2; half++){
-    float base = half * M_PI;
-    float a0 = base + 0.5, a1 = base + M_PI - 0.5;
-    int steps = 14;
-    for (int s = 0; s < steps; s++){
-      if (!fresh && (s % 2)) continue;
-      float aa = a0 + (a1-a0)*s/steps;
-      float ab = a0 + (a1-a0)*(s+1)/steps;
-      display.drawLine(cx+cos(aa)*r, cy+sin(aa)*r, cx+cos(ab)*r, cy+sin(ab)*r, GxEPD_BLACK);
-    }
-    float tip = a1;
-    int tx = cx+cos(tip)*r, ty = cy+sin(tip)*r;
-    float perp = tip + M_PI/2;
-    display.drawLine(tx, ty, tx+cos(tip-0.6)*4, ty+sin(tip-0.6)*4, GxEPD_BLACK);
-    display.drawLine(tx, ty, tx+cos(perp)*3 - cos(tip)*2, ty+sin(perp)*3 - sin(tip)*2, GxEPD_BLACK);
-  }
-  if (!fresh){
-    display.drawLine(cx-r-1, cy-r-1, cx+r+1, cy+r+1, GxEPD_BLACK);
-  }
-}
 void drawBattery(int x,int y,int pct,bool charging){
-  // NOTE 2026-07-14: re: "battery bar seems to drain the wrong
-  // direction" -- as written, the fill rect is anchored at its LEFT
-  // edge (x+2) and only its RIGHT edge moves as pct shrinks, so it
-  // should empty starting from the terminal/nub side (right, x+24) and
-  // progressively reveal emptiness moving leftward, keeping the far-
-  // left sliver filled longest -- i.e. it should already drain
-  // right-to-left, which matches what you described as correct. I
-  // don't see a display.setRotation() call anywhere in this file that
-  // would flip left/right, so if it still looks backwards on real
-  // hardware, check which side the little nub (x+24) actually renders
-  // on physically -- if the nub itself appears on the LEFT of the
-  // watch face, that confirms a rotation/mirroring happening below this
-  // code (in the GxEPD2 driver setup or panel mounting), not a logic
-  // bug here, and we'd fix it at that layer instead of by flipping this
-  // math blind.
   display.drawRect(x,y,24,11,GxEPD_BLACK);
   display.fillRect(x+24,y+3,2,5,GxEPD_BLACK);
   if (pct < 0) {
@@ -1899,27 +1543,8 @@ void drawBattery(int x,int y,int pct,bool charging){
     display.fillRect(cx-3, cy-1, 7, 3, GxEPD_BLACK);
   }
 }
-// BUG FIX 2026-07-17 (hypothesis, not yet confirmed against the real
-// sky -- flagging per usual practice, since this was found by tracing
-// the math rather than by direct observation): termFactor had the
-// wrong sign. For a row of half-width hw, the lit width this code
-// actually draws is (hw - termX) = hw*(1 - termFactor); as a fraction
-// of the row's full width (2*hw) that's (1 - termFactor)/2. With the
-// old `termFactor = 2*illum - 1`, that fraction simplifies to
-// `1 - illum` -- the OPPOSITE of illum. Concretely, that made a
-// near-new moon (illum near 0, e.g. the current moonFrac=0.024) render
-// as NEARLY FULLY LIT with only a thin dark sliver at one edge, and a
-// full moon (illum near 1) render as NEARLY FULLY DARK -- backwards in
-// both amount and, since the dark/light split is still one-sided per
-// row, in which edge the sliver sits on. Fixed by using
-// `termFactor = 1 - 2*illum` instead, which makes the lit fraction
-// equal illum directly: illum=0 -> termFactor=+1 -> only a hairline
-// sliver at the far edge is even eligible to be "lit" (correctly near-
-// dark); illum=1 -> termFactor=-1 -> virtually the whole width is lit
-// (correctly near-full). This also fixes the waxing/waning sweep
-// direction over the course of the month, since the old version had
-// the shaded region growing as the moon waxed toward full and
-// shrinking as it waned toward new -- the reverse of reality.
+// Lit fraction of the disc: each row draws hw * (1 - termFactor) of its 2 * hw
+// width, so termFactor = 1 - 2 * illum makes the lit share equal illum.
 void drawMoon(int cx,int cy,int r,float frac){
   float illum = (float)((1.0 - cos(frac * 2.0 * M_PI)) / 2.0);
   bool waxing = (frac < 0.5);
@@ -1987,74 +1612,12 @@ void drawWeatherIcon(WeatherIconCat cat, int cx, int cy, int r) {
   }
 }
 
-// ============================================================
-// Screen 1 (case 0) — Halachic Digital
-// MODIFIED 2026-07-13: the date corner (day/month/year) previously
-// always rendered heDay/heMonth/heYear via printHebrewRight() with NO
-// language check at all -- meaning it stayed Hebrew gematria even in
-// English mode, a real bug rather than a missing translation. Now
-// branches on languageEnglish: Hebrew mode is unchanged; English mode
-// shows the day and year as Arabic numerals and the month as an English
-// text string, using the numeric heDayNum/heYearNum/heMonthEn fields
-// fetched in fetchHebrewDate(). Numerals use a stock digit-capable font
-// (u8g2_font_helvB12_tf) rather than the frankruhl_hebrew_* fonts, which
-// were confirmed (via their own documented 31-glyph subset: Hebrew
-// letters + finals + geresh/gershayim + space + colon) to contain NO
-// ASCII digit glyphs at all.
-// ============================================================
-// ---- NEW: hero halachic time renderer, splitting hour/minute segments
-// (2026-07-13) ----
-// Needed because the 0-indexed hour convention means computeHalachicTime()
-// can return a literal "0" (Latin digit) for either segment in EITHER
-// language now (hour 0 at sunrise/sunset boundary, or exactly on a
-// half-hour boundary) -- gematria has no zero symbol, so "0" is used as
-// an explicit fallback regardless of language. But frankruhl_hebrew_42
-// (the Hebrew hero font) has no digit glyphs at all, so a mixed string
-// like "0:מו" would partially fail to render if drawn with one font for
-// the whole string. This function draws the string in segments, each
-// using whichever font actually has the needed glyphs for that specific
-// segment's content.
-//
-// IMPORTANT ordering detail: in Hebrew (RTL) mode, the correct visual
-// result is produced by reversing the WHOLE logical "hour:minute"
-// string FIRST (matching how printHebrewCentered/reverseUTF8 already
-// works everywhere else in this file), THEN splitting that already-
-// reversed string at its colon position to identify which physical
-// character range is which segment. Reversing each segment
-// INDEPENDENTLY (which an earlier version of this function did)
-// produces the wrong left-right ordering -- it puts the hour on the
-// visual left and minute on the right, which is backwards for RTL
-// reading order. Splitting the pre-reversed whole string instead keeps
-// each segment's internal letter order correct AND preserves the
-// correct visual left-right placement.
-//
-// Font size: REVISED 2026-07-13 based on REAL measured data (not
-// guessed). Diagnostic logging added in the previous fix confirmed via
-// real serial output: frankruhl_hebrew_42 measures ascent=39 descent=-12
-// (height=51px); u8g2_font_fub42_tf measures ascent=42 descent=-12
-// (height=54px) -- only a ~6% height difference, far too small to
-// explain Andrew's report that English numerals looked NOTICEABLY
-// larger. This points to font WEIGHT, not height, as the real driver:
-// frankruhl_hebrew_42 is a "Medium" weight font (per its own font
-// name), while u8g2_font_fub42_tf is BOLD ("fub" = FreeUniversal Bold).
-// A bold font at nearly the same height reads as visually heavier/
-// larger due to thicker strokes. Switched to u8g2_font_fur42_tf (the
-// REGULAR, non-bold weight in the same FreeUniversal family/size,
-// confirmed to exist in u8g2's font library alongside fub42 in the
-// same font-group listing) as a closer match to frankruhl_hebrew_42's
-// medium weight. Diagnostic logging updated to measure this new font
-// choice so the next test confirms with real numbers rather than
-// assuming this fully resolves it.
+// ---- Hero time ----
+// Drawn in parts because frankruhl_hebrew_42 has no digits: "0" and "—" need a
+// stock font even in Hebrew mode. For Hebrew, reverse the WHOLE "hour:minute"
+// string first and split it at the colon afterwards; reversing the parts one by
+// one puts the hour on the wrong side.
 void drawHeroHalachicTime(const String& heroTime, int cx, int cy) {
-  // COMPILE FIX 2026-07-13: this local variable was previously named
-  // "display", which SHADOWS the global e-paper display object (also
-  // named `display`, declared at file scope) for the entire rest of
-  // this function. Every `display.fillCircle(...)` call below was
-  // silently being resolved against this local String variable instead
-  // of the real GxEPD2 display object -- String has no fillCircle()
-  // method, so this failed to compile outright (confirmed via real
-  // build output: "class String has no member named fillCircle").
-  // Renamed to displayStr to eliminate the collision entirely.
   String displayStr = languageEnglish ? heroTime : reverseUTF8(heroTime.c_str());
   int colonIdx = displayStr.indexOf(':');
   String leftPart  = (colonIdx >= 0) ? displayStr.substring(0, colonIdx) : displayStr;
@@ -2070,13 +1633,7 @@ void drawHeroHalachicTime(const String& heroTime, int cx, int cy) {
   const uint8_t* leftFont  = needsDigitFont(leftPart)  ? u8g2_font_fur42_tf : frankruhl_hebrew_42;
   const uint8_t* rightFont = needsDigitFont(rightPart) ? u8g2_font_fur42_tf : frankruhl_hebrew_42;
 
-  // Real font metrics, measured via U8G2_FOR_ADAFRUIT_GFX's own
-  // getFontAscent()/getFontDescent() API. Originally added purely as
-  // diagnostic logging to debug a font-size mismatch (see git history);
-  // the values are now genuinely load-bearing for the colon-sizing math
-  // below (realFontHeight), so the measurement calls stay -- only the
-  // one-time diagnostic Serial.printf() that reported these numbers
-  // during development has been removed now that it served its purpose.
+  // Measured heights, used to size the colon below.
   u8g2Fonts.setFont(frankruhl_hebrew_42);
   int8_t heAscent = u8g2Fonts.getFontAscent();
   int8_t heDescent = u8g2Fonts.getFontDescent();
@@ -2084,68 +1641,9 @@ void drawHeroHalachicTime(const String& heroTime, int cx, int cy) {
   int8_t enAscent = u8g2Fonts.getFontAscent();
   int8_t enDescent = u8g2Fonts.getFontDescent();
 
-  // BUG FIX 2026-07-13: previously drew the colon as the font's own ':'
-  // glyph, back-to-back against the numerals with zero explicit gap on
-  // either side -- any unevenness in the visual spacing came from
-  // whatever left/right side-bearing the font itself baked into that
-  // glyph, which differs between frankruhl_hebrew_42 and
-  // u8g2_font_fub42_tf (two entirely different font files with
-  // different internal metrics). Fixed by removing the font's colon
-  // glyph entirely and instead: (1) reserving an explicit, EQUAL gap on
-  // both sides of the colon position, and (2) hand-drawing the colon as
-  // two small filled circles at a computed vertical midpoint relative
-  // to the numeral height, rather than relying on the colon glyph's own
-  // baseline-relative position (which, since cy is the shared text
-  // baseline, was never guaranteed to sit visually centered between the
-  // TOP and BOTTOM of the flanking numerals -- it was just wherever
-  // each font's own colon glyph happened to be drawn).
-  // CHANGE 2026-07-13: colon dots enlarged per Andrew's feedback that
-  // the previous size (radius = fontSize*0.045, ~1.9px at 42px) read as
-  // too small relative to the numeral height. Increased to a
-  // proportionally bigger, bolder colon that reads clearly next to
-  // 42px-tall numerals, while keeping the same equal-gap-on-both-sides
-  // and vertical-midpoint-centering approach from the original fix.
-  // Both Hebrew and English modes call this same function with the
-  // same cx/cy (100, 76 from drawScreen1) -- since the colon's position
-  // is computed relative to that shared cx/cy and the measured numeral
-  // widths, it already occupies the same screen position in both
-  // languages by construction; the size increase applies identically to
-  // both.
-  // BUG FIX 2026-07-13 (v2): the colon was sized using a single
-  // hardcoded fontSize=42 constant for BOTH languages, which never
-  // actually matched either font's REAL measured height (Hebrew: 51px,
-  // English fur42_tf: 54px, per the diagnostic log above) -- 42 was
-  // just a guess baked in before real measurements existed. This meant
-  // the colon was smaller than intended in BOTH languages, and
-  // specifically read as too small in English per Andrew's feedback
-  // (English numerals are the taller of the two real measured heights,
-  // so a colon sized off the wrong, smaller constant looked especially
-  // undersized next to them). Fixed by using each font's OWN real
-  // measured height (ascent - descent, already computed just above via
-  // getFontAscent()/getFontDescent()) to size the colon -- Hebrew mode
-  // scales off heAscent-heDescent (51), English mode off
-  // enAscent-enDescent (54).
-  //
-  // ADDITIONAL FIX: height-based scaling alone only gives English a
-  // ~6% larger colon than Hebrew (54 vs 51), which likely isn't enough
-  // to satisfy Andrew's direct request for a NOTICEABLY larger colon in
-  // English. The likely reason a proportionally-correct colon still
-  // reads as small in English: u8g2_font_fur42_tf is a REGULAR
-  // (non-bold) weight -- chosen last round specifically to REDUCE
-  // visual weight and better match frankruhl_hebrew_42's medium weight
-  // -- so its numerals have thinner strokes than a bold font would,
-  // making even a height-matched colon look proportionally slighter
-  // next to them.
-  //
-  // BUG FIX 2026-07-13 (v3): the previous fix boosted the DOT RADIUS
-  // for English mode, which Andrew reports made the colon read as too
-  // THICK/bulky. Per his direct feedback ("needs to be taller and the
-  // circles need to be smaller"), the radius boost is removed entirely
-  // -- circles are now smaller in both languages (base proportion
-  // reduced from 0.075 to 0.06 of font height) -- and the "bigger
-  // colon" effect for English is now achieved by boosting the
-  // SEPARATION between the two dots instead (taller overall colon),
-  // not by making each dot bigger.
+  // The colon is two drawn dots rather than the font's own glyph, for an equal
+  // gap on both sides and centring on the numerals. English numerals are thinner
+  // and a little taller, so there the dots sit further apart.
   int realFontHeight = languageEnglish ? (enAscent - enDescent) : (heAscent - heDescent);
   const float englishSeparationBoost = languageEnglish ? 1.5f : 1.0f;
   const int gap = (int)(realFontHeight * 0.12); // equal gap on each side of the colon
@@ -2182,36 +1680,14 @@ void drawHeroHalachicTime(const String& heroTime, int cx, int cy) {
 }
 
 // ============================================================
-// Screen 1 (case 0) — Halachic Digital
-// CHANGE 2026-07-13: English mode now shows ordinary WALL-CLOCK time
-// (via epochToWallClockTime()) in the hero position, rather than
-// halachic-hour notation, per Andrew's explicit request. Hebrew mode
-// still shows the halachic time as before (via computeHalachicTime()).
-// This screen now computes its own hero time internally from `now`
-// (newly passed in as a parameter) rather than trusting the shared
-// `heroTime` string computed once in setup() -- that shared string is
-// always halachic notation regardless of language, which no longer
-// matches what this screen needs to display in English mode. Screens
-// that still want the shared halachic heroTime value (there are none
-// left after this change, but the parameter is kept for now in case
-// other logic depends on it) are unaffected.
-void drawScreen1(time_t now, const String& heroTime, int battPct, bool syncFresh, bool charging){
+// Screen 1 (case 0) — Digital Watch Face
+// Hebrew: halachic time. English: wall-clock time.
+// ============================================================
+void drawScreen1(time_t now, const String& heroTime, int battPct, bool charging){
   display.fillScreen(GxEPD_WHITE);
-  // Sync indicator moved off this screen entirely -- replaced by a
-  // "Last Updated" timestamp line on the Settings screen instead (see
-  // drawSettings()). Battery moved to the upper-left corner, matching
-  // the corner-bracket framing convention used elsewhere.
   drawBattery(16,12,battPct,charging);
-  // BUG FIX 2026-07-13: real measured font data (from the on-device
-  // diagnostic log: frankruhl_hebrew_42 ascent=39, u8g2_font_fur42_tf
-  // ascent=42) shows English numerals extend 3px HIGHER above the
-  // shared baseline than Hebrew numerals do, at the same cy. Both
-  // fonts share text-baseline positioning (cy = baseline, glyph top =
-  // cy - ascent), so at the same cy, the taller-ascent English font's
-  // top sits 3px above the Hebrew font's top. Shifting English mode's
-  // baseline DOWN by that exact 3px difference (76 -> 79) makes the
-  // GLYPH TOPS align, per Andrew's request -- computed from real
-  // measurements, not estimated.
+  // English numerals are 3px taller above the baseline (ascent 42 vs 39), so
+  // their baseline sits 3px lower to line up the tops.
   String displayTime = languageEnglish ? epochToWallClockTime(now) : heroTime;
   int heroY = languageEnglish ? 79 : 76;
   drawHeroHalachicTime(displayTime, 100, heroY);
@@ -2239,22 +1715,10 @@ void drawScreen1(time_t now, const String& heroTime, int battPct, bool syncFresh
 }
 
 // ============================================================
-// Screen 2 (case 1) — Halachic Analog Face (Hebrew) / Wall-Clock Face (English)
-// HISTORY: this screen's numbering convention changed twice this
-// session -- first from 1-indexed to 0-indexed, then back to 1-indexed
-// per Andrew's final preference (aleph represents hour 1, not "0").
-// The current, final state as of 2026-07-13:
-//   - Hebrew mode: the original halachic asymmetric-sweep dial,
-//     numerals 1-12 (aleph-yud-bet), font frankruhl_hebrew_12.
-//   - English mode: a SEPARATE fixed-position 24-hour wall-clock dial
-//     (noon always at top, midnight always at bottom), with sunrise/
-//     sunset simply falling wherever they land on that fixed dial --
-//     see the languageEnglish branch inside drawHalachicAnalog() below
-//     for the actual implementation and angle-formula verification.
-// Also carries an earlier real bug fix (still in effect): the tick
-// ANGLES were always correct (verified against the actual
-// sh2_tickAngle() trig); only the printed Hebrew-dial numeral value
-// needed correcting to wrap properly at the 12-hour boundary.
+// Screen 2 (case 1) — Analog Watch Face
+// Hebrew: halachic dial, 12 day hours and 12 night hours stretched or squeezed
+// to the real length of the day. English: fixed 24-hour wall-clock dial.
+// ============================================================
 static const int16_t SH2_CX = 100, SH2_CY = 100, SH2_R = 92;
 
 static float sh2_tickAngle(float i, float sunriseA, float sunsetA,
@@ -2332,35 +1796,19 @@ static float sh2_currentHourIdx(time_t now, time_t sunrise, time_t sunset,
   }
 }
 
-void drawHalachicAnalog(time_t now, int battPct, bool charging) {
+void drawHalachicAnalog(time_t now) {
   display.fillScreen(GxEPD_WHITE);
-  // Battery icon removed from this screen per Andrew's request.
   if (sunsetEpoch <= sunriseEpoch) return;
 
   const float TWO_PI_F = 2.0f * PI;
   const float topA  = -PI / 2.0f;
 
   if (languageEnglish) {
-    // ============================================================
-    // NEW 2026-07-13: English-mode WALL-CLOCK dial. Per Andrew's
-    // explicit request, this is a standard 24-hour dial where NOON IS
-    // ALWAYS AT THE TOP (12 o'clock position) and MIDNIGHT IS ALWAYS AT
-    // THE BOTTOM (6 o'clock position) -- unlike the Hebrew halachic
-    // dial below, where noon/midnight position is fixed but sunrise/
-    // sunset symmetrically bracket the top based on that day's actual
-    // daylight length. Here, sunrise and sunset simply fall wherever
-    // they actually land on this FIXED-position 24-hour dial, and the
-    // dotted (day) / solid (night) arc boundary is drawn at those real
-    // positions rather than being symmetric around the top.
-    //
-    // Angle formula verified: for secondsSinceMidnight -> angle,
-    // frac = secondsSinceMidnight/86400 (0..1 through the day), and
-    // angle = topA + (frac - 0.5) * 2*PI. This correctly places noon
-    // (frac=0.5) at topA (-90deg/top) and midnight (frac=0 or 1) at
-    // topA +/- PI (bottom), confirmed against real sunrise/sunset test
-    // values before writing this code.
+    // ---- English: 24-hour wall-clock dial ----
+    // Noon is always at the top and midnight at the bottom; sunrise and sunset
+    // fall wherever they really are. angle = top + (fraction of day - 0.5) * 2 PI.
     auto wallClockAngle = [&](time_t epoch) -> float {
-      time_t shifted = epoch + localUtcOffsetSec;  // MODIFIED 2026-08-16
+      time_t shifted = epoch + localUtcOffsetSec;
       struct tm tmv; gmtime_r(&shifted, &tmv);
       float secondsSinceMidnight = tmv.tm_hour * 3600.0f + tmv.tm_min * 60.0f + tmv.tm_sec;
       float frac = secondsSinceMidnight / 86400.0f;
@@ -2370,38 +1818,21 @@ void drawHalachicAnalog(time_t now, int battPct, bool charging) {
     float sunriseA = wallClockAngle(sunriseEpoch);
     float sunsetA  = wallClockAngle(sunsetEpoch);
 
-    // Day arc (dotted) runs from sunrise to sunset the SHORT way
-    // (through noon/top); night arc (solid) runs from sunset to
-    // sunrise the short way (through midnight/bottom) -- same dotted/
-    // solid convention as the Hebrew dial, just at fixed clock
-    // positions instead of a symmetric sunrise/sunset sweep.
+    // Day arc (dotted) runs through the top, night arc (solid) through the bottom.
     sh2_drawDottedArc(SH2_CX, SH2_CY, SH2_R, sunriseA, sunsetA, 3, 2, 2);
     sh2_drawSolidArc(SH2_CX, SH2_CY, SH2_R, sunsetA, sunriseA + TWO_PI_F, 3);
 
     sh2_drawTick(SH2_CX, SH2_CY, sunriseA, SH2_R + 5, SH2_R - 9, 3);
     sh2_drawTick(SH2_CX, SH2_CY, sunsetA,  SH2_R + 5, SH2_R - 9, 3);
 
-    // 24 evenly-spaced ticks around the FIXED 24-hour dial (one tick
-    // per hour, hour 0 at bottom/midnight, hour 12 at top/noon).
+    // 24 ticks, one per hour.
     for (int h = 0; h < 24; h++) {
       float a = topA + ((h / 24.0f) - 0.5f) * TWO_PI_F;
       sh2_drawTick(SH2_CX, SH2_CY, a, SH2_R - 2, SH2_R - 9, 1);
     }
 
-    // Label every 3rd hour, matching the same "every 3rd tick" labeling
-    // density as the Hebrew dial. ANGLE is still computed from the raw
-    // 24-hour position h (0-21), since that's what correctly places
-    // each tick around the fixed dial -- only the DISPLAYED NUMBER is
-    // converted to its 12-hour equivalent.
-    //
-    // BUG FIX 2026-07-13: previously printed the raw 24-hour value h
-    // directly (0, 3, 6, 9, 12, 15, 18, 21) -- so midnight showed "0"
-    // instead of "12", and afternoon/evening hours showed their 24-hour
-    // form (15, 18, 21) instead of the expected 12-hour form (3, 6, 9).
-    // Confirmed wrong per Andrew's explicit feedback. Fixed with the
-    // same verified 24->12 conversion used in epochToWallClockTime():
-    // hour 0 displays as 12; hours 1-12 unchanged; hours 13-23 subtract
-    // 12.
+    // Label every 3rd hour. The angle uses the 24-hour value; the printed number
+    // is its 12-hour form.
     for (int h = 0; h < 24; h += 3) {
       float a = topA + ((h / 24.0f) - 0.5f) * TWO_PI_F;
       float lr = SH2_R - 20;
@@ -2412,14 +1843,10 @@ void drawHalachicAnalog(time_t now, int battPct, bool charging) {
       else if (h12 > 12) h12 -= 12;
       char buf[3];
       snprintf(buf, sizeof(buf), "%d", h12);
-      // SIZE BUMP 2026-07-14: ~30% bigger per Andrew's request
-      // (u8g2_font_6x10_tf -> u8g2_font_8x13_tf: +33% width, +30% height).
       u8g2Fonts.setFont(u8g2_font_8x13_tf);
       printPlainCentered(buf, x, y + 4);
     }
 
-    // Hour hand: angle is a direct function of the current wall-clock
-    // time (not day/night-relative like the Hebrew dial's hand).
     float handA = wallClockAngle(now);
     int16_t hx = SH2_CX + (int16_t)roundf(cosf(handA) * (SH2_R - 16));
     int16_t hy = SH2_CY + (int16_t)roundf(sinf(handA) * (SH2_R - 16));
@@ -2427,12 +1854,8 @@ void drawHalachicAnalog(time_t now, int battPct, bool charging) {
     display.drawLine(SH2_CX + 1, SH2_CY, hx + 1, hy, GxEPD_BLACK);
     display.fillCircle(SH2_CX, SH2_CY, 3, GxEPD_BLACK);
 
-    // Digital readout: ordinary wall-clock time, same position/sizing
-    // convention as the Hebrew dial's digital readout (between center
-    // and the numeral ring, on whichever half of the circle matches
-    // day/night -- isDaytime is set as a side effect of
-    // computeHalachicTime(), called via the shared heroTime computation
-    // in setup(), so it's already correct by the time this runs).
+    // Digital readout, on whichever half matches day or night. isDaytime was set
+    // by computeHalachicTime() earlier in this wake.
     String digitalTime = epochToWallClockTime(now);
     int digitalRadius = (SH2_R - 20) / 2;
     int baseY = isDaytime ? (SH2_CY + digitalRadius) : (SH2_CY - digitalRadius);
@@ -2441,16 +1864,7 @@ void drawHalachicAnalog(time_t now, int battPct, bool charging) {
     return;
   }
 
-  // ============================================================
-  // Hebrew mode: original halachic asymmetric-sweep dial (unchanged
-  // geometry from earlier this session), with two reversions per
-  // Andrew's latest feedback:
-  //   1. Numerals back to 1-12 (aleph represents hour 1 again),
-  //      matching the reverted 1-indexed computeHalachicTime()/
-  //      epochToHalachicTime() convention.
-  //   2. Numeral font back to frankruhl_hebrew_12 (was briefly 18px,
-  //      too large per Andrew's feedback).
-  // ============================================================
+  // ---- Hebrew: halachic dial ----
   float dayFraction = (float)(sunsetEpoch - sunriseEpoch) / 86400.0f;
   float daySweep    = dayFraction * TWO_PI_F;
   float nightSweep  = TWO_PI_F - daySweep;
@@ -2474,11 +1888,7 @@ void drawHalachicAnalog(time_t now, int battPct, bool charging) {
     float lr = SH2_R - 20;
     int16_t x = SH2_CX + (int16_t)roundf(cosf(a) * lr);
     int16_t y = SH2_CY + (int16_t)roundf(sinf(a) * lr);
-    // REVERTED 2026-07-13: back to 1-indexed display (tick index i=0
-    // now displays as hour 1/aleph, not "0"/omitted) -- matches the
-    // reverted computeHalachicTime()/epochToHalachicTime() convention.
-    // Day ticks (i<12) display i+1; night ticks (i>=12) display
-    // (i-12)+1.
+    // Day ticks (i < 12) and night ticks (i >= 12) both count hours 1-12.
     int displayHour = (i < 12) ? (i + 1) : (i - 12 + 1);
     u8g2Fonts.setFont(frankruhl_hebrew_12);
     String numeral = hebrewNumeral(displayHour);
@@ -2504,25 +1914,9 @@ void drawHalachicAnalog(time_t now, int battPct, bool charging) {
 
 // ============================================================
 // Screen 3 (case 2) — Zmanim List
-// MODIFIED 2026-07-13: the short-date corner (top-left) was previously
-// only drawn in Hebrew mode with no English equivalent -- a blank
-// corner in English mode, per the code's own TODO comment. Now uses
-// heDayNum (fetched in fetchHebrewDate()) to show the day as an Arabic
-// numeral in English mode, using a digit-capable stock font.
 // ============================================================
-// ---- General halachic-hour conversion for an arbitrary epoch (2026-07-13) ----
-// Extracted from computeHalachicTime()'s day/night branching logic so
-// any zmanim epoch (not just "now") can be converted to halachic
-// hour:minute notation. Needed for the Zmanim List screen: Andrew
-// clarified that the times shown there ARE genuinely halachic (real
-// Hebcal-computed zmanim), but were being displayed in ordinary
-// wall-clock hour:minute rather than halachic-hour notation (e.g.
-// Sunrise should read as the start of hour 1, not "5:58"). Dawn (Alot
-// Hashachar) specifically falls BEFORE sunrise, so it needs the same
-// night-side math already used for pre-sunrise/post-sunset times in
-// computeHalachicTime() -- this function reuses that exact logic
-// rather than assuming a single daytime-only formula would work for
-// every row.
+// Halachic hour:minute for any epoch, not just now. Dawn falls before sunrise,
+// so it uses the same night-side math as computeHalachicTime().
 String epochToHalachicTime(time_t epoch) {
   if (epoch <= 0 || sunsetEpoch <= sunriseEpoch) return "—";
 
@@ -2530,9 +1924,6 @@ String epochToHalachicTime(time_t epoch) {
     double dayLen = (double)(sunsetEpoch - sunriseEpoch);
     double halHour = dayLen / 12.0;
     double elapsed = (double)(epoch - sunriseEpoch);
-    // REVERTED 2026-07-13: back to the 1-indexed convention (sunrise =
-    // hour 1, represented by aleph), matching computeHalachicTime()'s
-    // reversion. See that function's comments for the full history.
     int hourNum = (int)(elapsed / halHour) + 1;
     if (hourNum > 12) hourNum = 12;
     double intoHour = fmod(elapsed, halHour);
@@ -2563,21 +1954,11 @@ void drawZmanimList() {
   display.fillScreen(GxEPD_WHITE);
 
   printBilingualRight("זמנים", "ZMANIM", 188, 26, frankruhl_hebrew_18, u8g2_font_helvB12_tf);
-  // Month now shown alongside the day, per Andrew's request -- was
-  // previously just the day number/gematria alone.
   if (!languageEnglish) {
     u8g2Fonts.setFont(frankruhl_hebrew_12);
     String dateStr = String(heDay) + " " + String(heMonth);
     printHebrewLeft(dateStr.c_str(), 12, 26);
   } else {
-    // SIZE BUMP 2026-07-17: was u8g2_font_5x7_tf, noticeably smaller than
-    // the Hebrew mode's frankruhl_hebrew_12 corner date directly above --
-    // bumped to u8g2_font_6x12_tf, the same stock-font swap already used
-    // elsewhere in this file (see the 2026-07-14 SIZE BUMP comments) to
-    // bring 5x7 English text up to Hebrew's visual scale. Width check:
-    // longest realistic string here is ~9-10 chars (e.g. "15 Tammuz")
-    // at 6px/char (~60px), starting at x=12 -- comfortably clear of the
-    // right-anchored "ZMANIM" header before x=188.
     u8g2Fonts.setFont(u8g2_font_6x12_tf);
     char dayBuf[4];
     snprintf(dayBuf, sizeof(dayBuf), "%d", heDayNum);
@@ -2600,28 +1981,9 @@ void drawZmanimList() {
   const int rowCount = sizeof(rows) / sizeof(rows[0]);
   int y = 56;
   for (int i = 0; i < rowCount; i++) {
-    // SIZE BUMP 2026-07-17: row labels' English font was u8g2_font_5x7_tf
-    // against Hebrew's frankruhl_hebrew_12 -- bumped to u8g2_font_6x12_tf,
-    // the same swap already applied elsewhere in this file. Width check:
-    // the widest label, "Earliest Mincha" (16 chars) at 6px/char is
-    // ~96px, right-anchored at x=188 (spans ~92-188) -- clear of the
-    // left-anchored time text below (widest time string well under
-    // 54px), so the two never meet mid-row. Row height (20px) already
-    // comfortably fits Hebrew's 12px-scale font, so it fits this
-    // matching-scale English font too.
     printBilingualRight(rows[i].he, rows[i].en, 188, y, frankruhl_hebrew_12, u8g2_font_6x12_tf);
-    // CHANGE 2026-07-13: English mode now shows ordinary WALL-CLOCK
-    // time (the real Hebcal-computed time-of-day for each zman, e.g.
-    // Sunrise really is 5:58 AM) rather than halachic-hour notation --
-    // per Andrew's request. No new data/fetch needed: sunriseEpoch and
-    // every other epoch here already come straight from Hebcal's own
-    // ISO8601 timestamps (see fetchZmanim()/parseISOToEpoch()), so
-    // epochToWallClockTime() just formats that same already-correct
-    // epoch as ordinary local time. Hebrew mode keeps the halachic-hour
-    // notation via epochToHalachicTime(), unchanged.
+    // English shows wall-clock time, Hebrew the halachic hour.
     String timeStr = languageEnglish ? epochToWallClockTime(rows[i].epoch) : epochToHalachicTime(rows[i].epoch);
-    // SIZE BUMP 2026-07-17: same 5x7 -> 6x12 swap as the row label above,
-    // for the same reason (matches Hebrew's frankruhl_hebrew_12 scale).
     u8g2Fonts.setFont(languageEnglish ? u8g2_font_6x12_tf : frankruhl_hebrew_12);
     printHebrewLeft(timeStr.c_str(), 12, y);
     y += 20;
@@ -2634,17 +1996,8 @@ void drawZmanimList() {
 }
 
 // ============================================================
-// Screen 4 (case 3) — Calendar Info (Omer counter / next holiday)
-// MODIFIED 2026-07-13:
-//   1. REAL BUG FIX (both languages): the Omer hero-day number was
-//      always rendered with frankruhl_hebrew_18, which has no digit
-//      glyphs -- so this number likely rendered as blank/missing glyphs
-//      in BOTH Hebrew and English mode, since dayBuf is always plain
-//      Arabic numerals regardless of language. Fixed by using a
-//      digit-capable font for this specific number.
-//   2. Holiday name (nextHolidayHebrew) was Hebrew-only with no English
-//      equivalent -- now branches to nextHolidayEn (fetched from
-//      Hebcal's own "title" field) in English mode.
+// Screen 4 (case 3) — Calendar Info: Omer count, or next holiday and candle
+// lighting
 // ============================================================
 void drawCalendarInfo(time_t nowUTC) {
   display.fillScreen(GxEPD_WHITE);
@@ -2659,13 +2012,6 @@ void drawCalendarInfo(time_t nowUTC) {
 
     String captionHe = String("יום ") + hebrewNumeral(omerDay) + " בעומר";
     String captionEn = String("Day ") + String(omerDay) + " of the Omer";
-    // SIZE BUMP 2026-07-17: was u8g2_font_5x7_tf vs Hebrew's
-    // frankruhl_hebrew_12 -- bumped to u8g2_font_6x12_tf (the same swap
-    // used elsewhere in this file). Clearance check: baseline is y=96,
-    // the progress bar starts at barY=104 -- an 8px gap. Hebrew's own
-    // frankruhl_hebrew_12 already renders here today at that same 8px
-    // gap without collision, so a similarly-scaled 12px-cell English
-    // font fits the same gap.
     printBilingualCentered(captionHe.c_str(), captionEn.c_str(), 100, 96, frankruhl_hebrew_12, u8g2_font_6x12_tf);
 
     int barX = 24, barY = 104, barW = 152, barH = 7;
@@ -2677,8 +2023,6 @@ void drawCalendarInfo(time_t nowUTC) {
       }
     }
   } else if (haveNextHoliday) {
-    // Renamed from "NEXT HOLIDAY"/"החג הבא" to "HOLIDAYS"/"חגים" per
-    // Andrew's request.
     printBilingualCentered("חגים", "HOLIDAYS", 100, 26, frankruhl_hebrew_18, u8g2_font_helvB12_tf);
     display.drawLine(8, 36, 192, 36, GxEPD_BLACK);
 
@@ -2698,34 +2042,14 @@ void drawCalendarInfo(time_t nowUTC) {
       captionHe = String("בעוד ") + hebrewNumeral(days) + " ימים";
       captionEn = String("in ") + String(days) + " days";
     }
-    // SIZE BUMP 2026-07-14: English caption was noticeably smaller than
-    // its Hebrew counterpart on this page (5x7 vs frankruhl_hebrew_12) --
-    // bumped to a matching-scale monospace stock font per Andrew's
-    // request, keeping the same fixed-width aesthetic used elsewhere.
     printBilingualCentered(captionHe.c_str(), captionEn.c_str(), 100, 90, frankruhl_hebrew_12, u8g2_font_6x12_tf);
 
     display.drawLine(8, 108, 192, 108, GxEPD_BLACK);
-    // SIZE BUMP 2026-07-17: was u8g2_font_5x7_tf -- this is the same
-    // header row as the "in X days" caption above it, which already got
-    // this exact 5x7 -> 6x12 swap on 2026-07-14 (see comment below at
-    // the occasion-line font), so this one had been missed. Clearance
-    // check: baseline y=124, next content line (Shabbat/occasion text)
-    // sits at y=140 -- 16px gap, comfortably more than the ~8px gap the
-    // Omer caption above proved sufficient for this same font swap.
     printBilingualCentered("הדלקת נרות הבאה", "NEXT CANDLE LIGHTING", 100, 124,
                             frankruhl_hebrew_12, u8g2_font_6x12_tf);
     if (haveNextCandle) {
-      // CHANGE 2026-07-13: English mode now shows ordinary WALL-CLOCK
-      // time for candle lighting, per Andrew's request -- this also
-      // removes the day-length approximation that affected the
-      // halachic-hour version (epochToHalachicTime() uses TODAY's
-      // cached sunriseEpoch/sunsetEpoch to compute halachic hour
-      // length, which is a small approximation for a FUTURE day's
-      // candle-lighting time; wall-clock time has no such dependency,
-      // since it's just reading the real UTC epoch's local hour/minute
-      // directly). Hebrew mode keeps the halachic-hour notation via
-      // epochToHalachicTime(), where that approximation still applies
-      // and remains worth flagging for that language only.
+      // English shows wall-clock time. Hebrew shows the halachic hour, worked out
+      // from TODAY's day length: a small approximation for a later date.
       String timeStr = languageEnglish ? epochToWallClockTime(nextCandleEpoch) : epochToHalachicTime(nextCandleEpoch);
       int candleDays = (int)floor((double)(nextCandleEpoch - nowUTC) / 86400.0);
       String dayLabelHe, dayLabelEn;
@@ -2733,26 +2057,13 @@ void drawCalendarInfo(time_t nowUTC) {
       else if (candleDays == 1) { dayLabelHe = "מחר"; dayLabelEn = "tomorrow"; }
       else { dayLabelHe = String("בעוד ") + hebrewNumeral(candleDays) + " ימים"; dayLabelEn = String("in ") + String(candleDays) + " days"; }
 
-      // Occasion line. BUG FIX 2026-07-13 (part 1): previously ALWAYS
-      // shown in English regardless of language mode -- fixed so the
-      // Hebrew-mode page is fully Hebrew, using the same parasha name
-      // table as the Torah Quotes screen for regular Shabbatot.
-      //
-      // CHANGE 2026-07-13 (part 2), per Andrew's explicit request: when
-      // the candle-lighting memo names a regular parasha ("Parashat
-      // X"), this line now simply reads "Shabbat" / "שבת" instead of
-      // naming the specific parasha -- since a parasha-named candle
-      // lighting always means an ordinary Shabbat (as opposed to a
-      // holiday eve, e.g. "Shavuot I", which still names the holiday).
-      // This applies identically in both languages.
+      // Occasion line. A memo naming a parasha means an ordinary Shabbat, so it just
+      // says "Shabbat"; a holiday eve names the holiday.
       if (nextCandleMemo[0] != '\0') {
         String memo = String(nextCandleMemo);
         const char* prefix = "Parashat ";
         if (memo.startsWith(prefix)) {
-          // Regular Shabbat -- show "Shabbat"/"שבת" rather than the
-          // specific parasha name.
           if (languageEnglish) {
-            // SIZE BUMP 2026-07-14, matching the caption bump above.
             u8g2Fonts.setFont(u8g2_font_6x12_tf);
             printPlainCentered("Shabbat", 100, 140);
           } else {
@@ -2760,12 +2071,8 @@ void drawCalendarInfo(time_t nowUTC) {
             printHebrewCentered("שבת", 100, 140);
           }
         } else {
-          // Holiday-eve memo (e.g. "Shavuot I") -- still names the
-          // specific holiday, since "Shabbat" wouldn't be accurate
-          // here. No Hebrew lookup table exists for holiday-eve names
-          // yet, so Hebrew mode still falls back to English text for
-          // this specific case -- a smaller, clearly-scoped remaining
-          // gap distinct from the regular-Shabbat case above.
+          // Holiday eve. There is no Hebrew table for these names, so Hebrew mode shows
+          // the English one.
           String occasionEn = String("for ") + memo;
           u8g2Fonts.setFont(u8g2_font_6x12_tf);
           printPlainCentered(occasionEn.c_str(), 100, 140);
@@ -2776,30 +2083,20 @@ void drawCalendarInfo(time_t nowUTC) {
       printPlainCentered(timeStr.c_str(), 100, 164);
       printBilingualCentered(dayLabelHe.c_str(), dayLabelEn.c_str(), 100, 184, frankruhl_hebrew_12, u8g2_font_6x12_tf);
     } else {
-      // SIZE BUMP 2026-07-17: was u8g2_font_5x7_tf; standalone fallback
-      // message with no neighboring content on this screen, so no
-      // clearance concern.
       printBilingualCentered("אין נתונים", "no data", 100, 152, frankruhl_hebrew_12, u8g2_font_6x12_tf);
     }
   } else {
     printBilingualCentered("לוח שנה", "CALENDAR", 100, 26, frankruhl_hebrew_18, u8g2_font_helvB12_tf);
     display.drawLine(8, 36, 192, 36, GxEPD_BLACK);
-    // SIZE BUMP 2026-07-17: was u8g2_font_5x7_tf; standalone fallback
-    // message with no neighboring content on this screen, so no
-    // clearance concern.
     printBilingualCentered("אין נתוני חג", "No holiday data", 100, 100, frankruhl_hebrew_12, u8g2_font_6x12_tf);
   }
 }
 
 // ============================================================
 // Screen 5 (case 4) — Torah Quotes
-// REPLACES the honest stub (drawTorahQuotesStub). Real implementation:
 //   - header: this week's parasha
 //   - body: today's quote, at one fixed size per language
 //   - footer: the verse it comes from
-// REWRITTEN 2026-12-21: more font sizes, real maqaf / period / ellipsis
-// glyphs, balanced line breaks, and the verse reference. The old day-of-week
-// label was drawn at y=210 on a 200px screen, so it had never been visible.
 // ============================================================
 struct QuoteFont {
   const uint8_t* font;
@@ -3014,43 +2311,16 @@ void drawTorahQuotes(time_t nowUTC) {
 
 // ============================================================
 // Screen 6 (case 5) — Weather
-// MODIFIED 2026-07-13: humidity, wind, and "6-DAY FORECAST" labels were
-// hardcoded English strings with no language branch at all -- now
-// bilingual. Main header and weekday abbreviations were already
-// correctly bilingual (unchanged).
 // ============================================================
 static const char* HEBREW_WEEKDAY[7] = {"א׳","ב׳","ג׳","ד׳","ה׳","ו׳","שבת"};
 static const char* ENGLISH_WEEKDAY[7] = {"Sun","Mon","Tue","Wed","Thu","Fri","Sat"};
 
-// ============================================================
-// REDESIGNED 2026-07-14 per Andrew's request:
-//  - Added a city-name line (resolved from zipCode via
-//    fetchCityName()/zippopotam.us -- see that function's own
-//    comments), shown right under the header divider.
-//  - Humidity/wind values+labels, forecast weekday labels, and
-//    forecast temps all bumped from u8g2_font_5x7_tf to
-//    u8g2_font_6x12_tf for readability (Hebrew fonts on this screen
-//    were already close to this size, so this also balances the two
-//    languages against each other better than before).
-//  - The "6-DAY FORECAST"/"תחזית שבועית" title line was removed
-//    entirely per Andrew's request; that freed vertical space (plus
-//    the room freed by moving the humidity/wind row up slightly) went
-//    toward the larger forecast fonts below and a touch more breathing
-//    room around the weekday row.
-// NOTE: Y-coordinates here are a first-pass estimate reasoned from the
-// previous layout's measurements, not yet confirmed on real hardware --
-// expect this screen specifically to need one real on-device look and
-// a possible small offset tweak, same as every other spacing pass this
-// project has gone through.
-// ============================================================
 void drawWeather() {
   display.fillScreen(GxEPD_WHITE);
   printBilingualCentered("מזג אוויר", "WEATHER", 100, 24, frankruhl_hebrew_18, u8g2_font_helvB12_tf);
   display.drawLine(8, 36, 192, 36, GxEPD_BLACK);
 
-  // City name (from zip, via fetchCityName()) -- a proper noun, so it's
-  // shown as-is regardless of language mode, same convention as the zip
-  // code / WiFi SSID display in Settings not being translated either.
+  // City name: a proper noun, so not translated.
   if (haveCityName && cityName[0] != '\0') {
     u8g2Fonts.setFont(u8g2_font_5x7_tf);
     printPlainCentered(cityName, 100, 48);
@@ -3071,21 +2341,7 @@ void drawWeather() {
   u8g2Fonts.setFont(u8g2_font_helvB18_tf);
   int tempW = u8g2Fonts.getUTF8Width(tempBuf);
 
-  // CENTERING FIX 2026-07-17: icon and temp were previously drawn at
-  // fixed x=44 / x=118 -- a leftover from an earlier layout pass that
-  // left the icon+temp group visibly off-center (biased left of the
-  // true page center, x=100) in BOTH language modes equally, since
-  // nothing in this block branches on languageEnglish (the temperature
-  // is always plain Arabic numerals, same in Hebrew and English). Now
-  // the icon diameter + a fixed gap + the REAL measured temp text width
-  // (via getUTF8Width, so this stays centered regardless of digit count
-  // -- e.g. a negative or 3-digit temperature) are summed into one
-  // group width, and that group is centered as a whole at x=100.
-  // NOTE: named mainIconR (not iconR) -- this function separately
-  // declares its own local `iconR` further down for the 6-day forecast
-  // row icons; reusing the name caused a real "conflicting declaration"
-  // build failure (confirmed via actual compiler output), since both
-  // are in the same function scope.
+  // Centre icon + gap + temperature as one group, using the measured text width.
   const int mainIconR = 20;
   const int iconTempGap = 14; // px between icon's right edge and the temp text
   int groupW = mainIconR * 2 + iconTempGap + tempW;
@@ -3112,8 +2368,6 @@ void drawWeather() {
     u8g2Fonts.setCursor(startX, 122); u8g2Fonts.print(humBuf);
     u8g2Fonts.setCursor(startX + humW + groupGap, 122); u8g2Fonts.print(windBuf);
   } else {
-    // Same left-of-label RTL layout as before, just measured/drawn with
-    // the bigger 6x12 numeric font instead of 5x7.
     const int pairGap = 8;     // px between a value and its own label
     const int groupGap = 20;   // px between the humidity pair and the wind pair
     u8g2Fonts.setFont(frankruhl_hebrew_12);
@@ -3145,9 +2399,6 @@ void drawWeather() {
 
   display.drawLine(8, 134, 192, 134, GxEPD_BLACK);
 
-  // "6-DAY FORECAST"/"תחזית שבועית" title removed per Andrew's request --
-  // straight to the day columns below, using the freed-up space for
-  // bigger text.
   int weekdayY = 154;
   int iconY = 170;
   int iconR = 10;
@@ -3179,19 +2430,10 @@ void drawWeather() {
   }
 }
 
-// English screen names for the toggle list (Settings screen).
-// RENAMED 2026-07-13 per Andrew's request: "Halachic Face" -> "Digital
-// Watch Face", "Halachic Analog" -> "Analog Watch Face".
+// Names for the on/off list in Settings.
 static const char* SCREEN_NAMES[6] = {
   "Digital Watch Face", "Analog Watch Face", "Zmanim List",
   "Calendar Info", "Torah Quotes", "Weather"
-};
-// ---- NEW: Hebrew screen names, parallel to SCREEN_NAMES above ----
-// Previously this array didn't exist at all -- the Settings screen's
-// per-screen toggle list was English-only regardless of language mode.
-static const char* SCREEN_NAMES_HE[6] = {
-  "פני שעון הלכתי", "שעון הלכתי אנלוגי", "רשימת זמנים",
-  "מידע לוח שנה", "דברי תורה", "מזג אוויר"
 };
 
 static const int SETTINGS_CONTENT_TOP = 36;
@@ -3226,51 +2468,17 @@ void drawProvisioningScreen(bool waitingForSubmit) {
 
 // ============================================================
 // Screen 7 (case 6) — Settings
-// NOT translated this session, by deliberate decision: this screen
-// packs 11 rows plus 5 section headers into a tightly-scrolled 148px
-// vertical band (SETTINGS_CONTENT_TOP..SETTINGS_CONTENT_BOTTOM), all
-// currently sized around English text at u8g2_font_5x7_tf. The
-// available Hebrew fonts run from frankruhl_hebrew_10 up to _18 in
-// fixed steps -- there's no size in that ladder small enough to match
-// 5x7's density without falling below the point where individual
-// letterforms were already confirmed (in this file's own font-build
-// comments) to lose legibility. Rather than force an awkward, cramped,
-// or illegible Hebrew rendering onto a screen this dense, Settings
-// stays English-only for now, unchanged from the original
-// implementation -- this was an explicit call, not an oversight.
-// GRA/MGA are similarly left as their original Latin-letter form here,
-// consistent with leaving the rest of this screen untouched. The dead
-// SCREEN_NAMES_HE array above is a leftover from before this decision --
-// harmless (referenced nowhere), kept in case Settings translation is
-// revisited later with a different layout.
+// English only, on purpose: no Hebrew font stays legible at the size this many
+// rows need.
 // ============================================================
 void drawSettings() {
   display.fillScreen(GxEPD_WHITE);
-  // Title changed to always show the English word "Settings", per
-  // Andrew's explicit request -- unlike every other bilingual header in
-  // this file, this one does NOT branch on languageEnglish.
   u8g2Fonts.setFont(u8g2_font_helvB12_tf);
   printPlainCentered("Settings", 100, 22);
   display.drawLine(8, 32, 192, 32, GxEPD_BLACK);
 
-  // Layout note (2026-07-13): the WiFi/Zip row now spans TWO display
-  // lines (WiFi name, then Zip code on its own line) instead of one
-  // combined line, and a new "Last Updated" line was added below Serve
-  // Debug Log. Both are informational display-only lines -- there is
-  // nothing to toggle on a zip code or a timestamp -- so per Andrew's
-  // confirmation, settingsCursor's 0-10 indexing and 11-row wraparound
-  // are UNCHANGED; these two lines are extra vertical space inserted
-  // into the layout, not new cursor stops. rowY[9] (WiFi/Zip Setup) and
-  // rowY[10] (Serve Debug Log) still map to the same cursor values as
-  // before; the new display-only lines get their own Y positions
-  // computed relative to rowY[9]/rowY[10] rather than their own cursor
-  // slot.
-  // BUG FIX 2026-07-13: Zip is now rowY[10], a REAL cursor stop (was
-  // previously just "zipRowY", a passive display-only Y position that
-  // the cursor could never actually land on -- see the button-handling
-  // fix in setup() for the full explanation). Serve Debug Log shifted
-  // from rowY[10] to rowY[11] to make room. rowY[] grown from 11 to 12
-  // slots to match.
+  // rowY[] holds one position per cursor stop; headers and the Last Updated line
+  // are not stops.
   int rowY[13];
   int headerY[5];
   int simY = 44;
@@ -3289,9 +2497,6 @@ void drawSettings() {
   simY += 13; rowY[10] = simY;                                // Zip (NOW a real cursor stop)
   simY += 13; rowY[11] = simY;                                // Serve Debug Log
   simY += 13; rowY[12] = simY;                                // Power Off
-  // Last Updated display line, directly below Serve Debug Log -- still
-  // a passive display-only line (nothing to toggle on a timestamp), so
-  // it correctly stays outside the cursor's addressable rows.
   simY += 12; int lastUpdatedRowY = simY;
   simY += 12; // room for the section-divider line under Setup
   int totalContentBottom = simY;
@@ -3306,15 +2511,8 @@ void drawSettings() {
   }
   int maxScroll = totalContentBottom - SETTINGS_CONTENT_BOTTOM;
   if (maxScroll < 0) maxScroll = 0;
-  // BUG FIX 2026-07-14: the Last Updated line (and its closing divider)
-  // sit below rowY[11], the last real cursor stop, and are NOT
-  // themselves cursor stops -- so the auto-scroll above, which only
-  // ever scrolls far enough to reveal whichever row the cursor is
-  // currently on, could never scroll far enough to reveal them. Once
-  // the cursor reaches the last stop (11), jump straight to maxScroll
-  // so the trailing informational lines actually become visible --
-  // confirmed this is why "Last Updated" never appeared no matter how
-  // far down Settings was scrolled.
+  // Last Updated sits below the last cursor stop, so scroll all the way down
+  // there or it could never be seen.
   if (settingsCursor == 12) {
     scrollOffset = maxScroll;
   }
@@ -3340,10 +2538,7 @@ void drawSettings() {
     if (selected) display.drawRect(8, y - 12, 184, 15, GxEPD_BLACK);
     display.drawCircle(24, y - 3, 4, GxEPD_BLACK);
     if (!languageEnglish) display.fillCircle(24, y - 3, 2, GxEPD_BLACK);
-    // These two labels are intentionally NOT translated by the language
-    // toggle -- they name the two options themselves (so the person can
-    // always find their way back regardless of current selection), not
-    // content that changes meaning with language mode.
+    // Each language is named in itself, so you can always find your way back.
     u8g2Fonts.setFont(frankruhl_hebrew_12v2);
     printHebrewLeft("עברית", 34, y);
     display.drawCircle(84, y - 3, 4, GxEPD_BLACK);
@@ -3415,67 +2610,20 @@ void drawSettings() {
       display.drawLine(22, y - 3, 24, y - 1, GxEPD_BLACK);
       display.drawLine(24, y - 1, 28, y - 7, GxEPD_BLACK);
     }
-    // BUG FIX 2026-07-13: this line never explicitly called setFont()
-    // before printing -- it silently relied on whatever font happened
-    // to already be active from earlier in this same function call
-    // (u8g2_font_5x7_tf, if the SCREENS header above was also drawn
-    // this frame). Once scrolled far enough that headerY[3] falls
-    // outside the visible band (which happens once scrollOffset grows
-    // past ~26px -- confirmed by simulating the real Y-position math),
-    // that setFont() call above never runs, and this loop was drawing
-    // with whatever font was ACTUALLY left over from before this
-    // function -- e.g. u8g2_font_helvB12_tf from the "Settings" title
-    // at the very top of this same draw call. This is exactly the "font
-    // size increases strangely near the bottom" symptom reported on
-    // real hardware. Fixed by setting the font explicitly, every
-    // iteration, regardless of whether the section header happens to
-    // be visible this frame.
+    // Set the font every time: when the header above has scrolled out of view,
+    // nothing else has set it.
     u8g2Fonts.setFont(u8g2_font_5x7_tf);
     u8g2Fonts.setCursor(38, y);
     u8g2Fonts.print(SCREEN_NAMES[i]);
   }
 
-  // BUG FIX 2026-07-13: this divider was genuinely MISSING entirely --
-  // unlike every other section transition in this screen (Language->
-  // Temperature, Temperature->Zmanim Method, Zmanim Method->Screens all
-  // have an explicit divider line drawn right after their content),
-  // there was no line at all between the end of the screen-toggle list
-  // BUG FIX 2026-07-13 (v2): the first attempt at this divider anchored
-  // its position to screenRowY[5] + 12, which looked right by analogy
-  // to the other section dividers, but was actually wrong -- it didn't
-  // account for the screen-row loop's OWN internal line-height advance
-  // (simY += 13 happens for EACH of the 6 rows, so by the time the loop
-  // exits, simY has already moved 13px past screenRowY[5] before the
-  // "+12+12" gap even begins). Confirmed via direct step-by-step
-  // simulation of the real layout arithmetic: this produced a 25px gap
-  // between the divider and the SETUP header, versus the 12px gap used
-  // at every other section boundary -- exactly matching Andrew's report
-  // of an uneven, larger gap here. Fixed by anchoring the divider
-  // relative to headerY[4] instead (working backward by the same 12px
-  // used everywhere else), which is correct regardless of the screen-
-  // row loop's internal step size, rather than trying to re-derive the
-  // same position forward from screenRowY[5].
+  // 12px above the next header, like every other divider.
   int screensToSetupDividerY = headerY[4] - 12;
   if (visible(screensToSetupDividerY)) {
     display.drawLine(8, screensToSetupDividerY - scrollOffset, 192, screensToSetupDividerY - scrollOffset, GxEPD_BLACK);
   }
 
-  // "SETUP" header + WiFi (row 9), Zip (row 10), Serve Debug Log
-  // (row 11) -- all THREE now independently selectable cursor stops.
-  //
-  // BUG FIX 2026-07-13: Andrew reported not being able to land the
-  // cursor on Zip at all, and only seeing it "render after you scroll
-  // past it" -- confirmed as a real structural bug: Zip was previously
-  // just a passive DISPLAY line squeezed between WiFi (cursor 9) and
-  // Serve Debug Log (cursor 10), with no cursor value of its own, so
-  // the cursor could only ever pass through its Y position while moving
-  // between the two real rows on either side of it -- it could never
-  // actually stop there. Fixed by giving Zip its own real cursor slot
-  // (10), with Serve Debug Log shifted to 11 to make room (see the
-  // settingsCursor wraparound and hold-action handling in setup() for
-  // the matching fix there). Each of the three rows now has its own
-  // independent selection box and "HOLD to configure"/"HOLD to
-  // activate" hint, rather than sharing one combined state.
+  // "SETUP" header, then WiFi, Zip, Serve Debug Log and Power Off
   if (visible(headerY[4])) {
     u8g2Fonts.setFont(u8g2_font_5x7_tf);
     u8g2Fonts.setCursor(12, headerY[4] - scrollOffset);
@@ -3503,11 +2651,7 @@ void drawSettings() {
     }
   }
 
-  // Row 10: Zip -- now a REAL, independently selectable cursor stop,
-  // with its own selection box and hint, exactly matching the WiFi row
-  // above. Holding on this row triggers the SAME WiFi/Location setup
-  // captive portal as the WiFi row (zip code is set through that same
-  // form), since there's no separate zip-only entry flow.
+  // Row 10: Zip. Opens the same setup portal as WiFi.
   if (visible(rowY[10])) {
     y = rowY[10] - scrollOffset;
     bool zipSelected = (settingsCursor == 10);
@@ -3528,7 +2672,7 @@ void drawSettings() {
     }
   }
 
-  // Row 11: Serve Debug Log (shifted from 10 to 11 to make room for Zip).
+  // Row 11: Serve Debug Log
   if (visible(rowY[11])) {
     y = rowY[11] - scrollOffset;
     bool selected = (settingsCursor == 11);
@@ -3559,19 +2703,14 @@ void drawSettings() {
     }
   }
 
-  // Last Updated line -- NEW 2026-07-13, replaces the sync
-  // freshness/staleness icon that used to appear on Screen 1. Shows the
-  // last successful full data sync (fresh boot NTP sync, sunset
-  // rollover, or manual WiFi/Zip setup re-fetch -- see
-  // lastSuccessfulUpdateEpoch's three set-sites in setup()). Not a
-  // cursor stop -- purely informational, matching the Zip line above.
+  // Last Updated: information only, not a cursor stop.
   if (visible(lastUpdatedRowY)) {
     y = lastUpdatedRowY - scrollOffset;
     u8g2Fonts.setFont(u8g2_font_5x7_tf);
     u8g2Fonts.setCursor(12, y);
     if (lastSuccessfulUpdateEpoch > 0) {
       struct tm updTm;
-      time_t shifted = lastSuccessfulUpdateEpoch + localUtcOffsetSec;  // MODIFIED 2026-08-16
+      time_t shifted = lastSuccessfulUpdateEpoch + localUtcOffsetSec;
       gmtime_r(&shifted, &updTm);
       char buf[40];
       snprintf(buf, sizeof(buf), "Last Updated: %02d:%02d, %02d/%02d/%04d",
@@ -3582,31 +2721,21 @@ void drawSettings() {
     }
   }
 
-  // Closing divider for the SETUP section -- previously the only
-  // section without one, per Andrew's feedback that it should match
-  // the visual style of every other section.
   if (visible(lastUpdatedRowY + 10)) {
     display.drawLine(8, lastUpdatedRowY + 10 - scrollOffset, 192, lastUpdatedRowY + 10 - scrollOffset, GxEPD_BLACK);
   }
 
-  // Footer instructions -- always fixed at the very bottom, never part of
-  // the scrolling content, so it can never overlap a row.
+  // Footer, fixed below the scrolling rows.
   display.drawLine(8, SETTINGS_FOOTER_Y - 9, 192, SETTINGS_FOOTER_Y - 9, GxEPD_BLACK);
   u8g2Fonts.setFont(u8g2_font_5x7_tf);
   u8g2Fonts.setCursor(12, SETTINGS_FOOTER_Y);
   u8g2Fonts.print("TOP BUTTONS: move   HOLD: select");
 }
 
-// ---- Always-RTL print helpers (2026-08-16) ----
-// printHebrewCentered()/printHebrewRight() deliberately SKIP the RTL reversal
-// when languageEnglish is true, because everywhere else in this file they are
-// handed a Hebrew string only in Hebrew mode and an English string in English
-// mode. Shiviti mode is the exception: its text is Hebrew in BOTH language
-// modes -- the shiviti is a sacred text, not interface chrome to be
-// translated, and the letter names are the Hebrew names of Hebrew letters.
-// Routing them through the language-conditional helpers would have rendered
-// every one of them mirrored for anyone with English selected. These variants
-// always reverse.
+// ---- Always-RTL print helpers ----
+// The normal helpers skip the RTL reversal in English mode, where they are
+// handed English text. Shiviti text is Hebrew in BOTH modes, so these always
+// reverse.
 void printHebrewCenteredRTL(const char* s, int cx, int y) {
   String r = reverseUTF8(s);
   int w = u8g2Fonts.getUTF8Width(r.c_str());
@@ -3619,20 +2748,10 @@ void printHebrewRightRTL(const char* s, int rx, int y) {
 }
 
 // ============================================================
-// Shiviti mode page 0 -- the shiviti itself
+// Shiviti mode, page 0 — the shiviti itself
+// Unpointed, because u8g2 can't stack nikkud. The baselines were placed from
+// measured ink; re-measure if you change a font size.
 // ============================================================
-// Three unpointed lines. Dropping the nikkud was a design decision, but it
-// also removed the only real technical obstacle here: every glyph in
-// "shiviti / YHVH / l'negdi tamid" is a plain Hebrew letter, so this renders
-// with the existing frankruhl_hebrew_* fonts and needs no bitmap at all.
-// (With nikkud it would have had to be a pre-rendered 200x200 XBM, because
-// u8g2 advances by glyph width and cannot stack combining marks.)
-//
-// Vertical placement was derived by measuring real ink bounds in the 200x200
-// mockup rather than by guessing font metrics -- the same reason this file
-// uses getFontAscent()/getFontDescent() elsewhere instead of trusting font
-// metadata. If you swap either font size, re-centre against measured ink, do
-// not just nudge the baselines.
 void drawShivitiScreen() {
   display.fillScreen(GxEPD_WHITE);
 
@@ -3661,22 +2780,11 @@ void drawShivitiScreen() {
 }
 
 // ============================================================
-// Shiviti mode pages 1..22 -- one Hebrew letter each
+// Shiviti mode, pages 1..22 — one Hebrew letter each
+// Position bar on top, paleo form bottom-left, letter name bottom-right. The
+// paleo glyphs are XBM bitmaps (no u8g2 font has them): use drawXBitmap, since
+// drawBitmap would mirror them.
 // ============================================================
-// Square letter large and centred, a 22-segment position bar along the top,
-// the paleo form bottom-left and the letter's name bottom-right.
-//
-// The paleo glyphs are the one part that genuinely cannot come from a font:
-// no u8g2 font covers the Unicode Phoenician block, so they ship as XBM data
-// in shaon_paleo.h (2288 bytes for all 22). Note drawXBitmap, not drawBitmap
-// -- XBM is LSB-first within each byte and drawBitmap would render every
-// glyph mirrored.
-//
-// SIZE NOTE: frankruhl_hebrew_42 is the largest Hebrew font currently built,
-// so the letter renders at 42px where the mockup used ~118px. It is legible
-// but nothing like as commanding. Building one more font at ~96px, subset to
-// just these 22 glyphs, is the single highest-value follow-up here; swap the
-// setFont() call below and re-centre.
 static const char* const SHIVITI_LETTERS[22] = {
   "א","ב","ג","ד","ה","ו","ז","ח","ט","י","כ","ל",
   "מ","נ","ס","ע","פ","צ","ק","ר","ש","ת"
@@ -3700,9 +2808,7 @@ void drawShivitiLetter(int i) {
     display.drawLine(x, y, x, y + dy, GxEPD_BLACK);
   }
 
-  // Position bar: 22 segments, filled through the current letter. This encodes
-  // real information (where you are in the alphabet), which is why it earns
-  // the space -- it is not decoration.
+  // Position bar: 22 segments, filled up to the current letter.
   const int x0 = 22, x1 = 178;
   const float segW = (float)(x1 - x0 - 21 * 2) / 22.0f;
   for (int k = 0; k < 22; k++) {
@@ -3711,17 +2817,8 @@ void drawShivitiLetter(int i) {
     else        display.drawLine(x, 21, x + (int)segW, 21, GxEPD_BLACK);
   }
 
-  // FONT BUMP 2026-08-17: frankruhl_hebrew_42 -> frankruhl_hebrew_68.
-  // Baseline y=115 is derived from measured per-glyph BDF boxes, not chosen
-  // by eye: the typical Hebrew letter in this font is 55px above baseline
-  // and does not descend, so centring 55px of ink in the 129px band between
-  // the position bar (y=23) and footer rule (y=152) puts the baseline at
-  // (23+152)/2 + 55/2 = 115. Verified the outliers clear both edges at that
-  // baseline -- lamed is the tallest at 76px above (tops out at y=39, clear
-  // of the bar) and qof the deepest at 15px below (bottoms at y=130, clear
-  // of the rule). Yod floats 24-55px above baseline, which is correct for
-  // that letter and is why the median rather than the font-wide ascent
-  // drives this number.
+  // Baseline 115 centres a typical letter (55px, no descent) between the bar and
+  // the footer rule, and still clears lamed (76px up) and qof (15px down).
   u8g2Fonts.setFont(frankruhl_hebrew_68);
   printHebrewCenteredRTL(SHIVITI_LETTERS[i], 100, 115);
 
@@ -3738,7 +2835,7 @@ void drawShivitiLetter(int i) {
 }
 
 // ---- Screen dispatch ----
-void drawCurrentScreen(time_t now, const String& heroTime, int battPct, bool syncFresh, bool charging) {
+void drawCurrentScreen(time_t now, const String& heroTime, int battPct, bool charging) {
   // Shiviti mode is an overlay, not a member of the screen rotation, so it is
   // checked before currentScreen is consulted at all.
   if (shivitiMode) {
@@ -3747,18 +2844,18 @@ void drawCurrentScreen(time_t now, const String& heroTime, int battPct, bool syn
     return;
   }
   switch (currentScreen) {
-    case 0:  drawScreen1(now, heroTime, battPct, syncFresh, charging); break;
-    case 1:  drawHalachicAnalog(now, battPct, charging); break;
+    case 0:  drawScreen1(now, heroTime, battPct, charging); break;
+    case 1:  drawHalachicAnalog(now); break;
     case 2:  drawZmanimList(); break;
     case 3:  drawCalendarInfo(now); break;
     case 4:  drawTorahQuotes(now); break;
     case 5:  drawWeather(); break;
     case 6:  drawSettings(); break;
-    default: drawScreen1(now, heroTime, battPct, syncFresh, charging); break;
+    default: drawScreen1(now, heroTime, battPct, charging); break;
   }
 }
 
-// ---- Fetch everything for the current Jewish day (split out 2026-12-21) ----
+// ---- Fetch everything for the current Jewish day ----
 // Needs WiFi up and the clock set; turns WiFi off when done.
 // loadPercent drives the bar on the wake-up screen.
 static volatile int loadPercent = 0;
@@ -3795,20 +2892,9 @@ bool fetchDayData() {
   return true;
 }
 
-// ---- NEW 2026-07-13: shared initial data-fetch sequence ----
-// Extracted from the original freshBoot block so the SAME logic can be
-// reused by the new retry-with-backoff mechanism below (see
-// dataFetchRetryCount) -- previously this WiFi-connect + NTP-sync +
-// full-fetch sequence only ever ran once, on fresh boot, with no way to
-// retry it later if it failed (confirmed real scenario: a live serial
-// log showed "WiFi failed on fresh boot", after which every data-
-// dependent screen stayed blank until the NEXT sunset rollover,
-// potentially many hours away). Returns true only if BOTH zmanim and
-// Hebrew-date fetches succeed (matching the original haveData=true
-// condition exactly) -- on success, sets haveData/lastSyncEpoch/
-// lastSuccessfulUpdateEpoch exactly as the original fresh-boot code did.
-// On failure, leaves those untouched so the caller's own retry-counter
-// logic decides what happens next.
+// ---- WiFi, clock, then everything else ----
+// Used on a fresh boot, after WiFi/zip setup, and for retries. On failure the
+// existing data is left alone and the caller decides what to do next.
 bool attemptInitialDataFetch() {
   Serial.println("Attempting initial data fetch (WiFi + NTP + zmanim/date/weather)");
   if (!wifiConnect()) {
@@ -3829,18 +2915,7 @@ bool attemptInitialDataFetch() {
 static bool fullRefreshRequested = false;
 static bool powerOffRequested = false;
 
-// ---- Settings row activation, extracted 2026-08-16 ----
-// Previously inlined inside DOWN's hold branch, which made DOWN the only
-// button that could operate Settings at all. Now that BOTH top buttons can
-// activate the selected row (top-left and top-right hold), this needs to be
-// callable from two places -- so it lives here rather than being duplicated.
-// The body is unchanged from the original; only the indentation moved.
-// ---- Sleep tail, extracted 2026-08-16 ----
-// Factored out of the bottom of setup() so the shiviti-mode timer-wake
-// shortcut can reach it without duplicating the wake-source configuration.
-// Arming both sources every time is what keeps buttons responsive: EXT1 on
-// ANY_LOW for the four buttons, plus a timer aligned to the next wall-clock
-// minute boundary.
+// Wakes on any button (LOW), or at the next minute boundary.
 void goToSleepUntilNextMinute() {
   pinMode(MENU_BTN_PIN,INPUT_PULLUP);
   pinMode(BACK_BTN_PIN,INPUT_PULLUP);
@@ -3880,79 +2955,11 @@ void activateSettingsRow() {
       char key[8]; snprintf(key, sizeof(key), "scr%d", idx);
       prefs.putBool(key, screenEnabled[idx]);
     } else if (settingsCursor == 9 || settingsCursor == 10) {
-      // REAL BUG FIX 2026-07-13: Zip is now its OWN real cursor
-      // stop (10), not just a display line squeezed between WiFi
-      // (9) and Serve Debug Log -- previously the cursor could
-      // only ever be 9 or 10 (old Serve Debug Log slot), meaning
-      // it was IMPOSSIBLE to land the cursor on the Zip row at
-      // all; you could only scroll PAST it while moving between
-      // WiFi and Serve Debug Log, exactly matching Andrew's
-      // report ("it only renders after you scroll past it").
-      // Both WiFi (9) and Zip (10) now trigger the same
-      // WiFi/Location setup captive portal, since zip code is set
-      // through that same form -- holding down on either row
-      // launches identical setup.
       startProvisioning();
       discardButtonPresses();
-      // ---- BUG FIX 2026-08-16: THE ROOT CAUSE OF THE COLORADO ----
-      // "watch frozen after changing WiFi settings" FAILURE.
-      //
-      // This block used to hand-roll its own post-provisioning
-      // re-fetch: wifiConnect(), then time(), then
-      // epochToLocalYMD() on that timestamp, then fetch everything
-      // for the resulting date, then unconditionally set
-      // haveData = true and stamp lastSyncEpoch/
-      // lastSuccessfulUpdateEpoch. It was the ONLY fetch path in
-      // this file with no configTime() call and no NTP wait --
-      // attemptInitialDataFetch() has both, and refuses to report
-      // success unless getLocalTime() comes back with a year >= 2025.
-      //
-      // That omission is harmless only when the clock already
-      // happens to be correct. It is catastrophic in exactly the
-      // situation this row exists to rescue: a fresh boot whose
-      // initial fetch FAILED (wrong SSID after travelling), where
-      // the RTC is still sitting at 1970 because NTP has never
-      // succeeded this power cycle. In that state, this code
-      // computed gy/gm/gd = 1970-01-01, fetched zmanim for that
-      // date, derived moonFrac from it, and then declared the whole
-      // thing a success.
-      //
-      // The damage was self-reinforcing rather than self-healing,
-      // because haveData = true is precisely the flag that GATES
-      // the retry-with-backoff block further down (`if (!haveData
-      // && !freshBoot)`). So the one action the user takes to fix a
-      // broken watch was the action that permanently disabled the
-      // mechanism designed to recover it. The watch then sat
-      // rendering 1970 zmanim forever, never retrying.
-      //
-      // Confirmed against a real captured wake log, final three
-      // records:
-      //   1751  button  syncBefore=1751 syncAfter=1751
-      //         syncFresh=yes battPct=100 moonFrac=0.749
-      // The log's first column IS nowUTC. A "successful sync" whose
-      // timestamp equals ~29 minutes-since-boot is not a sync; and
-      // moonFrac had been pinned at 0.000 through every preceding
-      // unsynced wake before jumping to 0.749 at this exact moment
-      // -- 0.749 being what calcMoonFraction() returns for
-      // 1970-01-01, not anything to do with the actual sky.
-      //
-      // Fix: call the shared attemptInitialDataFetch(), which does
-      // WiFi -> configTime -> NTP-with-year-check -> zmanim ->
-      // Hebrew date -> omer -> holiday/parasha -> weather ->
-      // moonFrac -> Torah CSV -> wifiOff, and sets haveData /
-      // lastSyncEpoch / lastSuccessfulUpdateEpoch ONLY on real
-      // success. Fetch order there is already correct for a
-      // location change: fetchZmanim() refreshes currentLatitude/
-      // currentLongitude from Hebcal's response before
-      // fetchWeather() consumes them, so weather follows the new
-      // zip automatically. It also now captures the new location's
-      // real UTC offset (see localUtcOffsetSec).
-      //
-      // Two deliberate behavior improvements come along with the
-      // consolidation: fetchNextHoliday() now always runs here
-      // (the old code skipped it whenever omerDay != 0, leaving the
-      // parasha name stale after a move), and the Torah quotes CSV
-      // is refreshed too.
+      // This must go through attemptInitialDataFetch(), which waits for a real clock.
+      // Fetching with an unset clock loads zmanim for 1970 and, by marking the data
+      // as good, switches off the retries that would have fixed it.
       if (attemptInitialDataFetch()) {
         Serial.println("Post-provisioning fetch succeeded");
         dataFetchRetryCount = 0;
@@ -3960,8 +2967,6 @@ void activateSettingsRow() {
         Serial.println("Post-provisioning fetch failed -- backoff retry will keep trying");
       }
     } else if (settingsCursor == 11) {
-      // Serve Debug Log, shifted from cursor 10 to 11 to make
-      // room for Zip's new real cursor slot at 10.
       startLogServer();
       discardButtonPresses();
     } else if (settingsCursor == 12) {
@@ -3969,9 +2974,8 @@ void activateSettingsRow() {
     }
 }
 
-// ---- Button actions (2026-12-21) ----
-// Lifted out of setup() so queued presses can be handled at any point in a
-// wake, not only as its first step.
+// ---- Button actions ----
+// Handles every queued press. Returns whether there were any.
 bool handleButtonPresses() {
   bool any = false;
   while (buttonPending() && !powerOffRequested) {
@@ -4039,10 +3043,9 @@ bool handleButtonPresses() {
   return any;
 }
 
-// ---- Wake-cycle steps (2026-12-21) ----
-// setup() used to be one straight line: read buttons, network, draw, sleep.
-// These are its pieces, so a wake can draw first and fetch second, and can
-// draw again if a button is pressed while it is still awake.
+// ---- Wake-cycle steps ----
+// Separate functions, so a wake can draw first and fetch second, and draw again
+// if a button is pressed while it is still awake.
 static String logRollover = "n/a";
 static String logWeather  = "n/a";
 static String logRetry    = "n/a";
@@ -4074,19 +3077,12 @@ void renderNow(bool forceFull, int ghostWeight) {
     display.setPartialWindow(0, 0, display.width(), display.height());
   }
   display.firstPage();
-  do { drawCurrentScreen(now, heroTime, lastBattPct, lastSyncFresh, charging); } while (display.nextPage());
+  do { drawCurrentScreen(now, heroTime, lastBattPct, charging); } while (display.nextPage());
   Serial.printf("Rendered screen %d (%s), halachic %s\n",
     currentScreen, full ? "full" : "partial", heroTime.c_str());
 }
 
-// MODIFIED 2026-08-16: added the clockIsSynced() guard. Without it, an
-// unsynced clock (time() still near 0 after a power loss) compared
-// against a stale, large sunsetEpoch silently suppresses the rollover
-// forever; and the mirror-image case would stamp lastSyncEpoch /
-// lastSuccessfulUpdateEpoch from a 1970 clock, reproducing the same
-// false-success signature this session's main fix removes from the
-// provisioning path. If the clock isn't real, no epoch comparison in
-// this block means anything, so don't make one.
+// An unset clock makes every comparison here meaningless, hence the check.
 bool rolloverDue() {
   time_t now; time(&now);
   return haveData && clockIsSynced() && now > sunsetEpoch;
@@ -4165,7 +3161,7 @@ void runWeatherUpdate() {
   wakesSinceWeatherFetch = 0;
 }
 
-// ---- Power off (2026-12-21) ----
+// ---- Power off ----
 // The board has no real power switch, so "off" is deep sleep with no minute
 // timer: no drawing, no WiFi, nothing until a button is held for
 // POWER_ON_HOLD_MS. The picture stays up because e-paper needs no power to
@@ -4193,7 +3189,7 @@ void drawPowerScreen(bool awake) {
   } while (display.nextPage());
 }
 
-// ---- Loading on power-on (2026-12-21) ----
+// ---- Loading on power-on ----
 // The fetches run in their own task so the bar can redraw (about half a
 // second each time) without holding them up.
 static volatile bool loadDone = false;
@@ -4284,14 +3280,9 @@ void setup(){
   Serial.begin(115200);
   if (freshBoot) delay(3000);   // lets a USB serial monitor attach
 
-  // ---- Shiviti mode: skip timer wakes entirely (2026-08-16) ----
-  // E-paper holds its last frame with zero power and the shiviti pages are
-  // completely static, so a once-a-minute wake has nothing to redraw. Bailing
-  // out here before display init, WiFi, fetching and logging is what keeps the
-  // mode from costing anything.
-  //
-  // Deliberate consequence: no clock updates while the shiviti is up. The mode
-  // persists until dismissed with a bottom button -- there is no idle timeout.
+  // ---- Shiviti mode: skip timer wakes entirely ----
+  // The pages are static and e-paper holds them without power, so there is
+  // nothing to redraw. The clock does not update until the shiviti is dismissed.
   if (shivitiMode && wake == ESP_SLEEP_WAKEUP_TIMER && !buttonPending()) {
     goToSleepUntilNextMinute();
   }
@@ -4337,63 +3328,21 @@ void setup(){
     savedZip.toCharArray(zipCode, sizeof(zipCode));
     if (prefs.isKey("partdump")) prefs.remove("partdump");  // old diagnostic leftover
     Serial.println("Fresh boot: NTP sync + initial data fetch");
-    // REFACTORED 2026-07-13: now calls the shared
-    // attemptInitialDataFetch() function (see its definition above
-    // setup()) instead of inline-duplicating the same WiFi/NTP/fetch
-    // logic -- this same function is also called from the new retry-
-    // with-backoff block further down, so both paths stay in sync
-    // rather than risking drift between two copies of the same logic.
     bool fetchOk = attemptInitialDataFetch();
     if (fetchOk) {
-      // Success on fresh boot: reset the retry counter to 0, so if a
-      // LATER failure happens (e.g. a sunset-rollover WiFi blip), the
-      // new retry mechanism starts its fast-retry phase fresh rather
-      // than inheriting any prior count.
       dataFetchRetryCount = 0;
     } else {
       Serial.println("Fresh boot initial data fetch failed -- will retry on subsequent wakes with backoff");
-      // Start the retry counter at 0; the retry block below (guarded by
-      // `if (!haveData)`) will begin incrementing it from the very next
-      // wake onward.
       dataFetchRetryCount = 0;
     }
   }
 
-  // ---- NEW 2026-07-13: fresh-boot-failure retry with backoff ----
-  // If haveData is still false on an ORDINARY (non-fresh-boot) wake --
-  // meaning the initial fresh-boot fetch failed and hasn't succeeded
-  // since -- retry attemptInitialDataFetch() here, with a backoff
-  // schedule so a prolonged WiFi outage doesn't hammer the radio every
-  // single minute forever (Andrew's explicit choice: fast retries at
-  // first, then slow down). Schedule: attempts 0-4 (the first ~5
-  // wakes, roughly 5 minutes at the 1-wake/minute cadence) retry every
-  // wake; after that, retry only once every 5 wakes (roughly every 5
-  // minutes) to conserve battery while a longer outage resolves.
-  // dataFetchRetryCount persists across deep sleep (RTC_DATA_ATTR) so
-  // this schedule is tracked correctly across many wake cycles, and
-  // resets to 0 the moment a fetch actually succeeds (handled both here
-  // and in attemptInitialDataFetch()'s caller in the freshBoot block
-  // above).
-  // Skipped on a button wake: the press gets its screen first, and the timer
-  // wake at the next minute does the retry.
+  // ---- Retry after a failed fetch ----
+  // Every wake for the first 5 tries, then every 5 minutes, then hourly after
+  // about an hour, so being away from WiFi doesn't drain the battery. Skipped on
+  // a button wake: the press gets its screen first, and the timer wake at the
+  // next minute does the retry.
   if (!haveData && !freshBoot && !buttonWake) {
-    // ---- NEW 2026-08-16: third "idle" backoff tier ----
-    // The original two-tier schedule bottomed out at one retry every 5
-    // wakes and stayed there FOREVER -- there was no give-up tier. A real
-    // captured log shows the consequence directly: over an 18-hour
-    // stretch out of WiFi range, `retry=attempted/failed` recurs every
-    // fifth record without pause, ~12 radio spin-ups per hour, while
-    // battPct walks 100 -> 80. That is roughly 1.1%/hour, i.e. a ~4-day
-    // life spent entirely on retries that cannot possibly succeed
-    // (wrong/absent network). Travelling is exactly when that matters
-    // most and exactly when it used to be worst.
-    //
-    // After IDLE_AFTER_COUNT wakes (~1 hour of trying) the schedule drops
-    // to once an hour. Nothing about responsiveness is lost: a button
-    // press still renders immediately, and holding DOWN on the WiFi/Zip
-    // row still forces a full re-fetch on the spot -- so the user-driven
-    // recovery path is unaffected, only the pointless background polling
-    // slows down.
     const int FAST_RETRY_COUNT = 5;
     const int SLOW_RETRY_INTERVAL_WAKES = 5;
     const int IDLE_AFTER_COUNT = 65;            // ~1 hour at 1 wake/minute
@@ -4426,9 +3375,6 @@ void setup(){
         logRetry = "attempted/failed";
       }
     } else {
-      // Record WHICH phase we're backing off in, so the wake log makes the
-      // schedule visible rather than showing an undifferentiated
-      // "skipped(backoff)" for hours on end.
       logRetry = String("skipped(") + retryPhase + ")";
     }
     dataFetchRetryCount++;
@@ -4468,12 +3414,7 @@ void setup(){
       "\tsyncBefore=" + String((long)lastSyncBefore) +
       "\tsyncAfter=" + String((long)lastSyncEpoch) +
       "\tsyncFresh=" + (lastSyncFresh ? "yes" : "no") +
-      // NEW 2026-08-16: an explicit "is the RTC holding real wall-clock
-      // time?" field. The timestamp column already implies this (a value
-      // of 1751 obviously isn't a 2026 epoch), but only if you happen to
-      // notice -- and not noticing is precisely what let the false
-      // syncFresh=yes go unread in the last captured log. Making it a
-      // named field means the next diagnosis is a grep, not an inference.
+      // Whether the clock is real; a sync recorded against an unset clock is a bug.
       "\tclockOk=" + (clockIsSynced() ? "yes" : "no") +
       "\tutcOffset=" + String(localUtcOffsetSec) +
       "\tclockFix=" + logClockFix +
@@ -4487,9 +3428,8 @@ void setup(){
     wakeLogAppend(line);
   }
 
-  // Partial refreshes leave the panel's voltage booster running, and nothing
-  // used to turn it off, so it stayed on through every minute of sleep. The
-  // image and the controller's copy of it both survive this.
+  // A partial refresh leaves the panel's voltage booster running; this turns it
+  // off. The image and the controller's copy of it both survive.
   display.hibernate();
   goToSleepUntilNextMinute();
 }
