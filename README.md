@@ -137,7 +137,7 @@ credentials: they are stored only on the watch.
 | [Hebcal](https://www.hebcal.com/home/195/jewish-calendar-rest-api) | zmanim, Hebrew dates, holidays, parasha, candle lighting |
 | [Open-Meteo](https://open-meteo.com/) | weather, no API key |
 | [zippopotam.us](https://api.zippopotam.us/) | zip → city name |
-| `data/torah_quotes.csv` | quotes, semicolon-delimited, fetched from this repo |
+| `data/torah_quotes.csv` | quotes and verse references, semicolon-delimited, fetched from this repo |
 
 The location's UTC offset is read from Hebcal's own ISO timestamps rather
 than hardcoded, so travel and daylight-saving are handled without the
@@ -182,6 +182,11 @@ Things that cost real debugging time and are easy to trip over again.
   `getFontDescent()`, or measure per-glyph BDF boxes.
 
 ### Font provenance
+
+The `shaon_quote_N` fonts (Torah Quotes page) are separate: google/fonts
+`FrankRuhlLibre[wght].ttf` at weight 500, rendered by FreeType at N pixels per
+em, then `bdfconv -b 0 -f 1`. They are the only Hebrew fonts here with a
+period, maqaf and ellipsis; in the others those characters draw nothing.
 
 `shaon_fonts.h` has mixed provenance. The 42/18/12 sizes came from a
 520-glyph `FrankRuhlLibre-Regular.ttf` and regenerate byte-for-byte with
