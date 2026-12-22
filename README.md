@@ -219,7 +219,8 @@ terms of the [GNU General Public License v3.0](LICENSE). It comes with no
 warranty.
 
 This covers the firmware, the artwork in `include/shaon_faces.h`, and the
-English translations in `data/torah_quotes.csv`, which are by Andrew Samuels.
+English translations in `data/torah_quotes.csv`, which were translated from the
+Hebrew for Shaon, with Claude.
 The fonts and libraries below keep their own licenses.
 
 ---
