@@ -13,7 +13,6 @@
 #include <esp_sleep.h>
 #include <esp_sntp.h>
 #include <esp_timer.h>
-#include <sys/time.h>
 #include <time.h>
 #include <vector>
 #include <math.h>
@@ -278,7 +277,6 @@ RTC_DATA_ATTR int    heDayNum = 0;
 RTC_DATA_ATTR int    heYearNum = 0;
 RTC_DATA_ATTR char   heMonthEn[16] = "";
 RTC_DATA_ATTR float  moonFrac = 0.0;
-RTC_DATA_ATTR time_t lastSyncEpoch = 0;   // when data was last successfully fetched
 // When data last loaded successfully, for Settings > Last Updated.
 RTC_DATA_ATTR time_t lastSuccessfulUpdateEpoch = 0;
 RTC_DATA_ATTR int    wakesSinceFullRefresh = 0;  // for periodic full-refresh to clear ghosting
@@ -323,83 +321,30 @@ RTC_DATA_ATTR bool zmanimMethodMGA = false;   // false = GRA (default), true = M
 RTC_DATA_ATTR bool tempFahrenheit = true;     // false = Celsius
 RTC_DATA_ATTR bool languageEnglish = false;   // false = Hebrew/gematria (default), true = English/Arabic numerals
 RTC_DATA_ATTR bool screenEnabled[6] = {true, true, true, true, true, true}; // indices 0-5 (Settings itself, index 6, is always on)
-RTC_DATA_ATTR int  settingsCursor = 0;        // 0=language, 1=temp unit, 2=GRA/MGA, 3-8=screenEnabled[0..5], 9=WiFi, 10=Zip, 11=Serve Debug Log, 12=Power Off
+RTC_DATA_ATTR int  settingsCursor = 0;        // 0=language, 1=temp unit, 2=GRA/MGA, 3-8=screenEnabled[0..5], 9=WiFi, 10=Zip, 11=Power Off
 
-// ---- Battery / charge pins (Watchy v3) ----
+// ---- Battery pins (Watchy v3) ----
 #define BATT_ADC_PIN 9
-#define CHRG_STATUS_PIN 10
 #define USB_DET_PIN 21   // official Watchy v3 pin for USB-plugged-in detection
-#define SYNC_STALE_SECONDS (25 * 3600)     // 25h without a sync => stale
+
+// See "Power off", further down.
+RTC_DATA_ATTR bool poweredOff = false;
 
 // Running battery estimate, 0-100; negative = nothing known yet.
 RTC_DATA_ATTR float  battEstimate = -1;
 RTC_DATA_ATTR time_t battEstimateEpoch = 0;
-RTC_DATA_ATTR bool   battSawCharging = false;   // charger pin has gone LOW since USB was plugged in
-int  battPinMv = 0;      // latest raw readings, kept for the wake log
-int  battChrgRaw = -1;
+RTC_DATA_ATTR float  battSaved = -1;     // last value written to NVS
+RTC_DATA_ATTR bool   battWasUsb = false; // plugged in at the previous reading
 bool battUsb = false;
 
 bool isDaytime = true;
 
-// ---- Persistent wake log ----
-#define LOG_FILE_PATH "/shaon_wake_log.txt"
-#define LOG_MAX_BYTES (600 * 1024)
 bool littleFsReady = false;
 
 void ensureLittleFsMounted() {
   if (littleFsReady) return;
   littleFsReady = LittleFS.begin(true);
-  if (!littleFsReady) {
-    Serial.println("ensureLittleFsMounted: LittleFS mount+format failed -- logging disabled this session");
-  }
-}
-
-void wakeLogAppend(const String& line) {
-  ensureLittleFsMounted();
-  if (!littleFsReady) return;
-  File f = LittleFS.open(LOG_FILE_PATH, FILE_APPEND);
-  if (!f) {
-    Serial.println("wakeLogAppend: failed to open log file for append");
-    return;
-  }
-  f.println(line);
-  f.close();
-
-  File check = LittleFS.open(LOG_FILE_PATH, FILE_READ);
-  if (check) {
-    size_t sz = check.size();
-    if (sz > LOG_MAX_BYTES) {
-      check.close();
-      // Trim to the newer half by streaming complete lines through a temp file.
-      // Reading the whole log into a String needs more heap than there is, and
-      // Arduino's String truncates silently when an allocation fails.
-      const char* logTmpPath = "/shaon_wake_log.tmp";
-      File src = LittleFS.open(LOG_FILE_PATH, FILE_READ);
-      File dst = LittleFS.open(logTmpPath, FILE_WRITE);
-      if (src && dst) {
-        size_t kept = 0;
-        src.seek(sz / 2);
-        src.readStringUntil('\n');   // discard the partial line at the cut point
-        while (src.available()) {
-          String ln = src.readStringUntil('\n');
-          ln.trim();                 // println() emits \r\n; strip the stray \r
-          if (ln.length()) { dst.println(ln); kept += ln.length() + 2; }
-        }
-        src.close();
-        dst.close();
-        LittleFS.remove(LOG_FILE_PATH);
-        LittleFS.rename(logTmpPath, LOG_FILE_PATH);
-        Serial.printf("wakeLogAppend: log exceeded %d bytes, trimmed to ~%d bytes\n",
-          LOG_MAX_BYTES, (int)kept);
-      } else {
-        if (src) src.close();
-        if (dst) dst.close();
-        Serial.println("wakeLogAppend: trim failed to open files -- leaving log as-is");
-      }
-    } else {
-      check.close();
-    }
-  }
+  if (!littleFsReady) Serial.println("LittleFS mount failed -- no Torah quotes");
 }
 
 // ---- Torah Quotes CSV cache ----
@@ -548,35 +493,19 @@ void wifiOff(){ WiFi.disconnect(true); WiFi.mode(WIFI_OFF); }
 RTC_DATA_ATTR time_t lastNtpEpoch = 0;
 static volatile bool ntpReplyArrived = false;
 static void onNtpReply(struct timeval*) { ntpReplyArrived = true; }
-String logClockFix = "n/a";   // seconds the last sync moved the clock
 
 bool syncClockFromNtp(uint32_t timeoutMs) {
-  bool wasSynced = clockIsSynced();
-  struct timeval before, after;
   ntpReplyArrived = false;
   sntp_set_time_sync_notification_cb(onNtpReply);
-  gettimeofday(&before, NULL);
   uint32_t startMs = millis();
   configTime(GMT_OFFSET_SEC, DST_OFFSET_SEC, "pool.ntp.org", "time.google.com");
   while (!ntpReplyArrived && millis() - startMs < timeoutMs) delay(20);
   if (!ntpReplyArrived) {
     Serial.println("NTP: no reply");
-    logClockFix = "noReply";
     return false;
   }
-  uint32_t elapsedMs = millis() - startMs;
-  gettimeofday(&after, NULL);
-  lastNtpEpoch = after.tv_sec;
-  if (wasSynced) {
-    double fix = (double)(after.tv_sec - before.tv_sec)
-               + (after.tv_usec - before.tv_usec) / 1e6 - elapsedMs / 1000.0;
-    char buf[24];
-    snprintf(buf, sizeof(buf), "%+.1fs", fix);
-    logClockFix = buf;
-  } else {
-    logClockFix = "firstSync";
-  }
-  Serial.printf("NTP: synced, clock moved %s\n", logClockFix.c_str());
+  time(&lastNtpEpoch);
+  Serial.println("NTP: synced");
   return true;
 }
 
@@ -687,91 +616,6 @@ void startProvisioning() {
   } else {
     Serial.println("WiFi/Location setup: new credentials saved");
   }
-}
-
-WebServer logServer(80);
-
-void handleLogRoot() {
-  ensureLittleFsMounted();
-  if (!littleFsReady) {
-    logServer.send(200, "text/plain", "LittleFS not mounted -- no log available this session.\n");
-    return;
-  }
-  File f = LittleFS.open(LOG_FILE_PATH, FILE_READ);
-  if (!f) {
-    logServer.send(200, "text/plain", "No log file yet (no wake has completed since last flash/format).\n");
-    return;
-  }
-  logServer.setContentLength(f.size());
-  logServer.send(200, "text/plain", "");
-  WiFiClient client = logServer.client();
-  uint8_t buf[512];
-  while (f.available()) {
-    size_t n = f.read(buf, sizeof(buf));
-    client.write(buf, n);
-  }
-  f.close();
-}
-
-void handleLogNotFound() {
-  logServer.sendHeader("Location", "/log", true);
-  logServer.send(302, "text/plain", "");
-}
-
-void startLogServer() {
-  Serial.println("Entering debug-log server mode");
-
-  WiFi.mode(WIFI_AP);
-  bool apCfgOk = WiFi.softAPConfig(SETUP_AP_IP, SETUP_AP_IP, IPAddress(255,255,255,0));
-  bool apOk = WiFi.softAP(SETUP_AP_SSID);
-  Serial.printf("Log server: softAPConfig()=%s  softAP()=%s  AP IP=%s\n",
-    apCfgOk ? "OK" : "FAIL", apOk ? "OK" : "FAIL",
-    WiFi.softAPIP().toString().c_str());
-
-  DNSServer logDns;
-  logDns.start(53, "*", SETUP_AP_IP);
-  int logFetchCount = 0;
-  logServer.on("/log", HTTP_GET, [&logFetchCount](){ handleLogRoot(); logFetchCount++; });
-  logServer.onNotFound(handleLogNotFound);
-  logServer.begin();
-
-  unsigned long startMs = millis();
-  const unsigned long LOG_SERVER_TIMEOUT_MS = 3UL * 60UL * 1000UL;
-  unsigned long lastScreenUpdate = 0;
-  while ((millis() - startMs) < LOG_SERVER_TIMEOUT_MS) {
-    logDns.processNextRequest();
-    logServer.handleClient();
-    if (millis() - lastScreenUpdate > 5000) {
-      unsigned long remainingSec = (LOG_SERVER_TIMEOUT_MS - (millis() - startMs)) / 1000;
-      display.setFullWindow();
-      display.firstPage();
-      do {
-        display.fillScreen(GxEPD_WHITE);
-        u8g2Fonts.setFont(u8g2_font_helvB12_tf);
-        printPlainCentered("Debug Log Server", 100, 30);
-        display.drawLine(8, 40, 192, 40, GxEPD_BLACK);
-        u8g2Fonts.setFont(u8g2_font_5x7_tf);
-        u8g2Fonts.setCursor(12, 60);  u8g2Fonts.print("1. Connect to WiFi:");
-        u8g2Fonts.setFont(u8g2_font_helvB12_tf);
-        printPlainCentered(SETUP_AP_SSID, 100, 78);
-        u8g2Fonts.setFont(u8g2_font_5x7_tf);
-        u8g2Fonts.setCursor(12, 100); u8g2Fonts.print("2. Visit this address:");
-        u8g2Fonts.setFont(u8g2_font_helvB12_tf);
-        printPlainCentered("192.168.4.1/log", 100, 120);
-        u8g2Fonts.setFont(u8g2_font_5x7_tf);
-        char statusLine[48];
-        snprintf(statusLine, sizeof(statusLine), "Served %d time(s). %lus left.", logFetchCount, remainingSec);
-        u8g2Fonts.setCursor(12, 190); u8g2Fonts.print(statusLine);
-      } while (display.nextPage());
-      lastScreenUpdate = millis();
-    }
-    delay(2);
-  }
-
-  logServer.stop();
-  logDns.stop();
-  WiFi.softAPdisconnect(true);
-  Serial.printf("Debug log server: window elapsed, served %d time(s) total\n", logFetchCount);
 }
 
 // ---- Fetch the Torah Quotes CSV ----
@@ -972,52 +816,55 @@ int computeTodayDayOfWeek(time_t nowUTC) {
 
 // ---- Battery ----
 // The battery reaches BATT_ADC_PIN through a divider: Vbat = pin * 460/360
-// (sqfmi/Watchy, src/Watchy.h, for this board). The ESP32-S3 can't measure
-// more than ~3.1V on a pin, so anything above ~3.95V reads as the same
-// clipped number, about 3114mV.
+// (sqfmi/Watchy, src/Watchy.h, for this board). Three limits shape this code,
+// all confirmed on the watch:
+//   - The ESP32-S3 can't measure more than ~3.1V on a pin, so a well-charged
+//     battery always reads the same, about 3114mV.
+//   - On USB the pin reads that same ceiling, even with an empty battery.
+//   - The charger's status pin (GPIO10) never changes.
 //
-//   Below the ceiling: use the measured voltage.
-//   Above it (roughly the top 30%): count down from the last known level.
-//   On USB: count up by TIME charged, so a 5-second top-up adds nothing.
-//     Voltage reads high while charging, so there it is only an upper limit.
+// So: below the ceiling, follow the measured voltage; above it, count down by
+// time; on USB, count up by TIME charged, so a short top-up adds only a little.
 //
-// The two rates are assumptions. They only matter in the top 30% and while
-// charging; the measured voltage takes over below that.
-#define BATT_DIVIDER (460.0f / 360.0f)
+// The curve and drain rate come from one full discharge, 22-25 December 2026:
+// 67.6 hours of normal wear. The charge rate is an assumption, but only shows
+// while plugged in: once unplugged, the voltage corrects it.
 #define BATT_PIN_CEILING_MV 3080
-#define BATT_CEILING_PCT 68.0f           // level at which the pin clips
-#define BATT_DRAIN_PCT_PER_HOUR 1.0f     // ~4 days per charge
+#define BATT_CEILING_PCT 85.0f           // level at which the pin reaches it
+#define BATT_DRAIN_PCT_PER_HOUR 1.5f
 #define BATT_CHARGE_PCT_PER_HOUR 33.0f   // ~3 hours from empty
 
-// Typical resting LiPo curve; far from linear between full and empty.
-float lipoPercent(float v) {
-  static const float V[]   = {3.27, 3.61, 3.69, 3.73, 3.77, 3.80, 3.84, 3.87, 3.95, 4.02, 4.11, 4.20};
-  static const float PCT[] = {   0,    5,   10,   20,   30,   40,   50,   60,   70,   80,   90,  100};
-  if (v <= V[0]) return 0;
-  for (int i = 1; i < 12; i++) {
-    if (v < V[i]) return PCT[i-1] + (PCT[i] - PCT[i-1]) * (v - V[i-1]) / (V[i] - V[i-1]);
+// Pin voltage -> percent of running time left.
+float percentFromPin(int mv) {
+  static const int   MV[]  = {2500, 2650, 2731, 2791, 2841, 2884, 2912, 2945, 2964, 2980, 2990, 2997, 3001, 3007, 3021, 3044, 3057, 3069, 3080};
+  static const float PCT[] = {   0,    3,    6,    9,   12,   15,   18,   21,   24,   27,   33,   39,   45,   51,   57,   65,   75,   81,   85};
+  const int n = sizeof(MV) / sizeof(MV[0]);
+  if (mv <= MV[0]) return 0;
+  for (int i = 1; i < n; i++) {
+    if (mv < MV[i]) return PCT[i-1] + (PCT[i] - PCT[i-1]) * (mv - MV[i-1]) / (float)(MV[i] - MV[i-1]);
   }
-  return 100;
+  return BATT_CEILING_PCT;
 }
 
 // Pure step function: everything it needs comes in as arguments.
-float nextBatteryEstimate(float est, float hours, bool usb, bool chargeDone, int pinMv) {
-  bool readable = pinMv < BATT_PIN_CEILING_MV;
-  float measured = readable ? lipoPercent(pinMv / 1000.0f * BATT_DIVIDER) : 0;
-
-  if (est < 0) est = readable ? measured : (usb ? BATT_CEILING_PCT : 85.0f);
+float nextBatteryEstimate(float est, float hours, bool usb, bool justUnplugged, int pinMv) {
+  bool readable = !usb && pinMv < BATT_PIN_CEILING_MV;
   if (usb) {
+    if (est < 0) est = 50;       // no idea yet
     est += hours * BATT_CHARGE_PCT_PER_HOUR;
-    if (readable && est > measured) est = measured;
-    if (chargeDone) est = 100;
+  } else if (!readable) {
+    est = max(est - hours * BATT_DRAIN_PCT_PER_HOUR, BATT_CEILING_PCT);
   } else {
-    est -= hours * BATT_DRAIN_PCT_PER_HOUR;
-    if (readable) {
-      // Follow the voltage down. Ignore small rises, which are just the cell
-      // recovering after WiFi, so the gauge doesn't bob up and down.
-      if (est > measured || measured - est > 8) est = measured;
-    } else if (est < BATT_CEILING_PCT) {
-      est = BATT_CEILING_PCT;
+    float measured = percentFromPin(pinMv);
+    if (est < 0 || justUnplugged || measured - est > 25) {
+      est = measured;            // also: charged while nobody was looking
+    } else {
+      // Mostly time, pulled gently towards the voltage. In the middle of the
+      // range the curve is so flat that a few mV of noise, or a cold night,
+      // would otherwise swing the gauge by several percent.
+      est -= hours * BATT_DRAIN_PCT_PER_HOUR;
+      if (measured < est) est += (measured - est) * min(1.0f, hours / 2);
+      est = max(est, measured - 10);
     }
   }
   return est < 0 ? 0 : (est > 100 ? 100 : est);
@@ -1025,21 +872,12 @@ float nextBatteryEstimate(float est, float hours, bool usb, bool chargeDone, int
 
 int readBatteryPct() {
   pinMode(USB_DET_PIN, INPUT);
-  pinMode(CHRG_STATUS_PIN, INPUT_PULLUP);
   battUsb = digitalRead(USB_DET_PIN) == HIGH;
-  battChrgRaw = digitalRead(CHRG_STATUS_PIN);
 
   analogSetPinAttenuation(BATT_ADC_PIN, ADC_11db);
   uint32_t sum = 0;
   for (int i = 0; i < 16; i++) sum += analogReadMilliVolts(BATT_ADC_PIN);
-  battPinMv = sum / 16;
-
-  // The charger should pull its status pin LOW while charging and let go when
-  // finished. HIGH alone proves nothing (it could be unconnected), so it only
-  // counts as "full" after we have seen it LOW on this same plug-in.
-  if (!battUsb) battSawCharging = false;
-  else if (battChrgRaw == LOW) battSawCharging = true;
-  bool chargeDone = battUsb && battSawCharging && battChrgRaw == HIGH;
+  int pinMv = sum / 16;
 
   time_t now; time(&now);
   float hours = 0;
@@ -1048,11 +886,21 @@ int readBatteryPct() {
       hours = (now - battEstimateEpoch) / 3600.0f;
     battEstimateEpoch = now;
   }
-  battEstimate = nextBatteryEstimate(battEstimate, hours, battUsb, chargeDone, battPinMv);
-  Serial.printf("Battery: pin %dmV (%.2fV%s) usb=%d chrg=%d -> %.0f%%\n",
-    battPinMv, battPinMv / 1000.0f * BATT_DIVIDER,
-    battPinMv >= BATT_PIN_CEILING_MV ? "+, clipped" : "", battUsb, battChrgRaw, battEstimate);
+  // Time only counts as charging if it was plugged in at both ends, and as
+  // draining only if the watch was on.
+  if (battUsb ? !battWasUsb : poweredOff) hours = 0;
+  battEstimate = nextBatteryEstimate(battEstimate, hours, battUsb, battWasUsb && !battUsb, pinMv);
+  battWasUsb = battUsb;
+  Serial.printf("Battery: pin %dmV usb=%d -> %.0f%%\n", pinMv, battUsb, battEstimate);
   return (int)(battEstimate + 0.5f);
+}
+
+// Keep a copy in NVS: a flat battery or a hard reset wipes the estimate, and
+// on the charger there is no way to measure it again.
+void saveBatteryEstimate() {
+  if (battEstimate < 0 || fabsf(battEstimate - battSaved) < 5) return;
+  prefs.putFloat("batt", battEstimate);
+  battSaved = battEstimate;
 }
 
 // Plugged in and not yet full. Call after readBatteryPct().
@@ -2479,7 +2327,7 @@ void drawSettings() {
 
   // rowY[] holds one position per cursor stop; headers and the Last Updated line
   // are not stops.
-  int rowY[13];
+  int rowY[12];
   int headerY[5];
   int simY = 44;
   headerY[0] = simY;            simY += 14; rowY[0] = simY;
@@ -2494,9 +2342,8 @@ void drawSettings() {
   for (int i = 0; i < 6; i++) rowY[3 + i] = screenRowY[i];
   simY += 12; simY += 12;
   headerY[4] = simY;            simY += 14; rowY[9] = simY;   // WiFi
-  simY += 13; rowY[10] = simY;                                // Zip (NOW a real cursor stop)
-  simY += 13; rowY[11] = simY;                                // Serve Debug Log
-  simY += 13; rowY[12] = simY;                                // Power Off
+  simY += 13; rowY[10] = simY;                                // Zip
+  simY += 13; rowY[11] = simY;                                // Power Off
   simY += 12; int lastUpdatedRowY = simY;
   simY += 12; // room for the section-divider line under Setup
   int totalContentBottom = simY;
@@ -2513,7 +2360,7 @@ void drawSettings() {
   if (maxScroll < 0) maxScroll = 0;
   // Last Updated sits below the last cursor stop, so scroll all the way down
   // there or it could never be seen.
-  if (settingsCursor == 12) {
+  if (settingsCursor == 11) {
     scrollOffset = maxScroll;
   }
   if (scrollOffset > maxScroll) scrollOffset = maxScroll;
@@ -2623,7 +2470,7 @@ void drawSettings() {
     display.drawLine(8, screensToSetupDividerY - scrollOffset, 192, screensToSetupDividerY - scrollOffset, GxEPD_BLACK);
   }
 
-  // "SETUP" header, then WiFi, Zip, Serve Debug Log and Power Off
+  // "SETUP" header, then WiFi, Zip and Power Off
   if (visible(headerY[4])) {
     u8g2Fonts.setFont(u8g2_font_5x7_tf);
     u8g2Fonts.setCursor(12, headerY[4] - scrollOffset);
@@ -2672,26 +2519,10 @@ void drawSettings() {
     }
   }
 
-  // Row 11: Serve Debug Log
+  // Row 11: Power Off
   if (visible(rowY[11])) {
     y = rowY[11] - scrollOffset;
     bool selected = (settingsCursor == 11);
-    if (selected) display.drawRect(8, y - 9, 184, 12, GxEPD_BLACK);
-    u8g2Fonts.setFont(u8g2_font_5x7_tf);
-    u8g2Fonts.setCursor(12, y);
-    u8g2Fonts.print("Serve Debug Log");
-    if (selected) {
-      const char* hint = "HOLD to activate";
-      int hintW = u8g2Fonts.getUTF8Width(hint);
-      u8g2Fonts.setCursor(188 - hintW, y);
-      u8g2Fonts.print(hint);
-    }
-  }
-
-  // Row 12: Power Off
-  if (visible(rowY[12])) {
-    y = rowY[12] - scrollOffset;
-    bool selected = (settingsCursor == 12);
     if (selected) display.drawRect(8, y - 9, 184, 12, GxEPD_BLACK);
     u8g2Fonts.setFont(u8g2_font_5x7_tf);
     u8g2Fonts.setCursor(12, y);
@@ -2887,7 +2718,6 @@ bool fetchDayData() {
   loadPercent = 100;
   if (!okZ || !okD) return false;
   haveData = true;
-  time(&lastSyncEpoch);
   time(&lastSuccessfulUpdateEpoch);
   return true;
 }
@@ -2967,9 +2797,6 @@ void activateSettingsRow() {
         Serial.println("Post-provisioning fetch failed -- backoff retry will keep trying");
       }
     } else if (settingsCursor == 11) {
-      startLogServer();
-      discardButtonPresses();
-    } else if (settingsCursor == 12) {
       powerOffRequested = true;
     }
 }
@@ -3014,8 +2841,8 @@ bool handleButtonPresses() {
       if (pressWasHold(p, SETTINGS_HOLD_MS)) {
         activateSettingsRow();
       } else {
-        // 13 cursor stops (0-12); +12 is -1 modulo 13.
-        settingsCursor = (settingsCursor + (p.pin == BACK_BTN_PIN ? 12 : 1)) % 13;
+        // 12 cursor stops (0-11); +11 is -1 modulo 12.
+        settingsCursor = (settingsCursor + (p.pin == BACK_BTN_PIN ? 11 : 1)) % 12;
       }
 
     } else if (p.pin == BACK_BTN_PIN) {
@@ -3046,12 +2873,6 @@ bool handleButtonPresses() {
 // ---- Wake-cycle steps ----
 // Separate functions, so a wake can draw first and fetch second, and draw again
 // if a button is pressed while it is still awake.
-static String logRollover = "n/a";
-static String logWeather  = "n/a";
-static String logRetry    = "n/a";
-static int    lastBattPct = -1;
-static bool   lastSyncFresh = false;
-
 // Button-driven draws use the quick partial refresh (~0.5s) rather than the
 // flashing full one (~2s). Switching between whole screens leaves more
 // ghosting than a ticking minute does, so each one counts as several minutes
@@ -3062,10 +2883,9 @@ static bool   lastSyncFresh = false;
 void renderNow(bool forceFull, int ghostWeight) {
   time_t now; time(&now);
   String heroTime = haveData ? computeHalachicTime(now) : "—";
-  lastBattPct = readBatteryPct();
+  int battPct = readBatteryPct();
+  saveBatteryEstimate();
   bool charging = isCharging();
-  lastSyncFresh = haveData && lastSyncEpoch > 0 &&
-                  (now - lastSyncEpoch) < SYNC_STALE_SECONDS;
 
   bool full = forceFull || fullRefreshRequested || wakesSinceFullRefresh >= FULL_REFRESH_EVERY;
   fullRefreshRequested = false;
@@ -3077,7 +2897,7 @@ void renderNow(bool forceFull, int ghostWeight) {
     display.setPartialWindow(0, 0, display.width(), display.height());
   }
   display.firstPage();
-  do { drawCurrentScreen(now, heroTime, lastBattPct, charging); } while (display.nextPage());
+  do { drawCurrentScreen(now, heroTime, battPct, charging); } while (display.nextPage());
   Serial.printf("Rendered screen %d (%s), halachic %s\n",
     currentScreen, full ? "full" : "partial", heroTime.c_str());
 }
@@ -3097,7 +2917,6 @@ void runSunsetRollover(bool afterButton) {
   bool wifiOk = wifiConnect(afterButton);
   if (!wifiOk && afterButton && buttonPending()) {
     wifiOff();
-    logRollover = "postponed";
     return;
   }
   if (wifiOk) {
@@ -3107,7 +2926,6 @@ void runSunsetRollover(bool afterButton) {
     syncClockFromNtp(20000);
     if (!rolloverDue()) {
       wifiOff();
-      logRollover = "early(clockWasFast)";
       return;
     }
     time_t now; time(&now);
@@ -3124,7 +2942,6 @@ void runSunsetRollover(bool afterButton) {
     wifiOff();
     if (okZ && sunsetEpoch > oldSunset) {
       rolloverOk = true;
-      time(&lastSyncEpoch);
       time(&lastSuccessfulUpdateEpoch);
     } else {
       Serial.println("Rollover fetch did not produce a newer sunset — will retry next wake");
@@ -3133,7 +2950,6 @@ void runSunsetRollover(bool afterButton) {
     Serial.println("WiFi failed during sunset rollover — will retry next wake");
   }
   if (!rolloverOk) haveData = false;
-  logRollover = String(wifiOk ? "wifiOK" : "wifiFAIL") + "/" + (rolloverOk ? "rolloverOK" : "rolloverFAIL");
 }
 
 // Runs after the minute has been drawn, so slow WiFi never holds up the time.
@@ -3146,27 +2962,25 @@ void runWeatherUpdate() {
   bool wifiOk = wifiConnect(true);
   if (!wifiOk && buttonPending()) {
     wifiOff();
-    logWeather = "postponed";   // counter untouched, so the next wake retries
-    return;
+    return;   // counter untouched, so the next wake retries
   }
-  bool weatherOk = false;
   if (wifiOk) {
     time_t now; time(&now);
     long ntpAge = (long)(now - lastNtpEpoch);
     if (ntpAge < 0 || ntpAge > NTP_MAX_AGE_SECONDS) syncClockFromNtp(8000);
-    weatherOk = fetchWeather();
+    fetchWeather();
     wifiOff();
   }
-  logWeather = String(wifiOk ? "wifiOK" : "wifiFAIL") + "/" + (weatherOk ? "fetchOK" : "fetchFAIL");
   wakesSinceWeatherFetch = 0;
 }
 
 // ---- Power off ----
-// The board has no real power switch, so "off" is deep sleep with no minute
-// timer: no drawing, no WiFi, nothing until a button is held for
-// POWER_ON_HOLD_MS. The picture stays up because e-paper needs no power to
-// hold it.
-RTC_DATA_ATTR bool poweredOff = false;
+// The board has no real power switch, so "off" is deep sleep: no drawing and no
+// WiFi until a button is held for POWER_ON_HOLD_MS. The picture stays up
+// because e-paper needs no power to hold it. The only thing that still runs is
+// a split-second battery reading every OFF_CHECK_MINUTES, so that charging
+// while off is counted.
+#define OFF_CHECK_MINUTES 30
 
 void drawLoadingBar(int percent) {
   display.drawRoundRect(40, 174, 120, 12, 5, GxEPD_BLACK);
@@ -3246,15 +3060,13 @@ void sleepPoweredOff() {
   uint64_t wakeMask = BTN_PIN_MASK & ~stuckButtonMask;
   if (!wakeMask) wakeMask = BTN_PIN_MASK;   // never leave it with no way back on
   esp_sleep_enable_ext1_wakeup(wakeMask, ESP_EXT1_WAKEUP_ANY_LOW);
+  esp_sleep_enable_timer_wakeup(OFF_CHECK_MINUTES * 60ULL * 1000000ULL);
   esp_deep_sleep_start();
 }
 
 // Does nothing unless power-off was asked for; if it was, does not return.
 void powerOffIfRequested() {
   if (!powerOffRequested) return;
-  lastBattPct = readBatteryPct();
-  time_t now; time(&now);
-  wakeLogAppend(String(now) + "\tpowerOff\tbattPct=" + String(lastBattPct) + "\tbattMv=" + String(battPinMv));
   if (currentScreen == 6) currentScreen = 0;   // come back to the time, not to Settings
   settingsCursor = 0;
   poweredOff = true;
@@ -3271,6 +3083,7 @@ void setup(){
   bool powerOn = false;
   if (freshBoot) poweredOff = false;
   if (poweredOff) {
+    readBatteryPct();
     if (!buttonPending() || !pressWasHold(btnQueue[btnTail % BTN_QUEUE_SIZE], POWER_ON_HOLD_MS)) sleepPoweredOff();
     poweredOff = false;
     powerOn = true;
@@ -3300,12 +3113,10 @@ void setup(){
   // On a fresh boot, presses wait until settings are loaded and drawn.
   bool buttonWake = powerOn || (!freshBoot && handleButtonPresses());
   powerOffIfRequested();
-  time_t lastSyncBefore = lastSyncEpoch;
 
   if (powerOn) {
     // The clock has drifted and the day may have changed: reload everything.
     drawPowerScreen(true);
-    battEstimateEpoch = 0;   // don't charge the time spent off to the battery
     dataFetchRetryCount = 0;
     if (!loadWithProgressBar() && rolloverDue()) haveData = false;  // yesterday's; the retry takes over
     discardButtonPresses();
@@ -3326,7 +3137,7 @@ void setup(){
     savedSsid.toCharArray(wifiSsid, sizeof(wifiSsid));
     savedPass.toCharArray(wifiPassword, sizeof(wifiPassword));
     savedZip.toCharArray(zipCode, sizeof(zipCode));
-    if (prefs.isKey("partdump")) prefs.remove("partdump");  // old diagnostic leftover
+    battEstimate = battSaved = prefs.getFloat("batt", -1);
     Serial.println("Fresh boot: NTP sync + initial data fetch");
     bool fetchOk = attemptInitialDataFetch();
     if (fetchOk) {
@@ -3369,13 +3180,9 @@ void setup(){
       if (retryOk) {
         Serial.println("Retry succeeded -- data fetch recovered");
         dataFetchRetryCount = 0;
-        logRetry = "attempted/succeeded";
       } else {
         Serial.println("Retry failed -- will try again per backoff schedule");
-        logRetry = "attempted/failed";
       }
-    } else {
-      logRetry = String("skipped(") + retryPhase + ")";
     }
     dataFetchRetryCount++;
   }
@@ -3402,39 +3209,6 @@ void setup(){
     powerOffIfRequested();
     if (handled) renderNow(false, BUTTON_DRAW_GHOST_WEIGHT);
     else if (waitForButtonsUp()) break;
-  }
-
-  // Log every wake where something happened, and otherwise one in fifteen: a
-  // line for every minute would fill the log in well under a day.
-  static RTC_DATA_ATTR int quietWakes = 0;
-  static RTC_DATA_ATTR bool lastLoggedUsb = false;
-  bool eventful = wake != ESP_SLEEP_WAKEUP_TIMER || btnHead > 0 || battUsb != lastLoggedUsb ||
-                  logRollover != "n/a" || logWeather != "n/a" || logClockFix != "n/a" ||
-                  logRetry.startsWith("attempted") || !clockIsSynced();
-  if (eventful || ++quietWakes >= 15) {
-    quietWakes = 0;
-    lastLoggedUsb = battUsb;
-    time_t nowUTC; time(&nowUTC);
-    const char* wakeReason = powerOn ? "powerOn" : freshBoot ? "freshBoot" : (wake == ESP_SLEEP_WAKEUP_EXT1 ? "button" : "timer");
-    String line = String(nowUTC) + "\t" + wakeReason +
-      "\trollover=" + logRollover +
-      "\tweather=" + logWeather +
-      "\tretry=" + logRetry +
-      "\tsyncBefore=" + String((long)lastSyncBefore) +
-      "\tsyncAfter=" + String((long)lastSyncEpoch) +
-      "\tsyncFresh=" + (lastSyncFresh ? "yes" : "no") +
-      // Whether the clock is real; a sync recorded against an unset clock is a bug.
-      "\tclockOk=" + (clockIsSynced() ? "yes" : "no") +
-      "\tutcOffset=" + String(localUtcOffsetSec) +
-      "\tclockFix=" + logClockFix +
-      "\tpresses=" + String((unsigned)btnHead) +
-      "\tawakeMs=" + String(millis()) +
-      "\tbattPct=" + String(lastBattPct) +
-      "\tbattMv=" + String(battPinMv) +
-      "\tusb=" + String((int)battUsb) +
-      "\tchrg=" + String(battChrgRaw) +
-      "\tmoonFrac=" + String(moonFrac, 3);
-    wakeLogAppend(line);
   }
 
   // A partial refresh leaves the panel's voltage booster running; this turns it

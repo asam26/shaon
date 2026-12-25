@@ -31,7 +31,7 @@ in Settings; Settings itself is always reachable.
 5. **Torah Quotes** — a quote from the week's parasha, with its reference
 6. **Weather** — current conditions plus a 6-day forecast
 7. **Settings** — language, units, GRA/MGA, screen toggles, WiFi/zip setup,
-   debug log, power off
+   power off
 
 ### Shiviti mode
 
@@ -53,6 +53,7 @@ a sleeping moon and stops updating. Hold **any button for 2 seconds** to turn
 it back on: a waking sun and a loading bar appear while it resyncs the clock
 and reloads the day's data. "Off" is deep sleep without the minute timer,
 since the board has no power switch, so the battery still drains very slowly.
+It still takes a battery reading every half hour, to notice charging.
 
 ---
 
@@ -106,32 +107,7 @@ than 4 seconds, then release **BACK first**, then UP. After the upload, do the
 hard reset from the table above (release **UP first**) to start it.
 
 Native USB-CDC does **not** survive deep sleep on the ESP32-S3, so serial
-is only reliable on the first wake after a reset. For anything beyond that,
-use the on-device log below.
-
----
-
-## Debug log
-
-Every wake where something happened, plus one quiet wake in fifteen, appends
-a tab-separated record to LittleFS. Retrieve it with
-Settings → *Serve Debug Log* (hold), then join the `Shaon-Setup` access
-point and open `192.168.4.1/log`.
-
-```
-1784820841  timer  rollover=n/a  weather=n/a  retry=skipped(slow)
-            syncBefore=…  syncAfter=…  syncFresh=no  clockOk=yes
-            utcOffset=-25200  clockFix=+1.4s  presses=0  awakeMs=1130
-            battPct=69  battMv=3064  usb=0  chrg=1  moonFrac=0.261
-```
-
-`clockFix` is how far an NTP sync moved the clock on that wake (`n/a` when no
-sync was due). `presses` and `awakeMs` are the button presses handled and the
-total time awake.
-
-`clockOk` reports whether the RTC actually holds real wall-clock time — a
-`syncFresh=yes` alongside `clockOk=no` means a sync was recorded against an
-unset clock.
+is only reliable on the first wake after a reset.
 
 ---
 
@@ -169,10 +145,11 @@ Things that cost real debugging time and are easy to trip over again.
 - **The clock drifts between NTP syncs.** It runs on the ESP32's internal
   oscillator while asleep, so it is re-synced at every sunset rollover and
   every six hours alongside a weather fetch.
-- **The battery can't be measured above ~3.95V.** The divider (460/360) puts
-  more than the ADC's 3.1V limit on the pin, so `battMv` sits near 3114 until
-  roughly 70%. Above that the level is estimated from time; below it, it is
-  measured.
+- **The battery can't be measured near full, or while charging.** More than
+  the ADC's 3.1V limit reaches the pin above roughly 85%, and also whenever USB
+  is connected, and the charger's status pin (GPIO10) never changes. Those
+  levels are estimated from time; the rest is measured, using a curve recorded
+  over one full 67.6-hour discharge.
 - **Call `display.hibernate()` before sleeping.** After a partial refresh the
   panel's booster otherwise stays on.
 - **Buttons are sampled every 5ms while awake**, not read by interrupt: one
@@ -219,7 +196,8 @@ terms of the [GNU General Public License v3.0](LICENSE). It comes with no
 warranty.
 
 This covers the firmware, the artwork in `include/shaon_faces.h`, and the
-English translations in `data/torah_quotes.csv`, which are by Andrew Samuels.
+English translations in `data/torah_quotes.csv`, which were translated from the
+Hebrew for Shaon, with Claude.
 The fonts and libraries below keep their own licenses.
 
 ---
