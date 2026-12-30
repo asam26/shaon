@@ -161,7 +161,8 @@ is only reliable on the first wake after a reset.
 
 First boot, or after moving: Settings → *WiFi* or *Zip* (hold) opens a
 captive portal on the `Shaon-Setup` access point. Enter the network and a
-US zip code; everything else follows from those. There are no built-in WiFi
+US zip code; everything else follows from those.
+Any button closes it without saving. There are no built-in WiFi
 credentials: they are stored only on the watch.
 
 ---

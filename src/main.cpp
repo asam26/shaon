@@ -591,7 +591,7 @@ void handleTzedakahSave();
 void drawTzedakahSetup(const char* network, const char* password);
 
 // Serves one of two forms: WiFi and zip, or Tzedakah. Only the one asked for is
-// reachable. Returns whether it was submitted.
+// reachable. Any button closes it. Returns whether it was submitted.
 static bool provisionTzedakah = false;
 void provisionRoot() { if (provisionTzedakah) handleTzedakahRoot(); else handleProvisionRoot(); }
 void provisionSave() { if (provisionTzedakah) handleTzedakahSave(); else handleProvisionSave(); }
@@ -630,7 +630,8 @@ bool startProvisioning(bool tzedakah = false) {
   // Tzedakah gets longer: it has a key and up to seven tax IDs to enter.
   const unsigned long PROVISION_TIMEOUT_MS = (tzedakah ? 15UL : 5UL) * 60UL * 1000UL;
   unsigned long lastStatusPrint = 0;
-  while (!provisionSubmitted && (millis() - startMs) < PROVISION_TIMEOUT_MS) {
+  discardButtonPresses();   // the hold that opened this must not close it
+  while (!provisionSubmitted && !buttonPending() && (millis() - startMs) < PROVISION_TIMEOUT_MS) {
     provisionDns.processNextRequest();
     provisionServer.handleClient();
     if (millis() - lastStatusPrint > 5000) {
@@ -645,7 +646,8 @@ bool startProvisioning(bool tzedakah = false) {
   WiFi.softAPdisconnect(true);
 
   if (!provisionSubmitted) {
-    Serial.println("Setup timed out with no submission");
+    Serial.println("Setup closed or timed out, nothing saved");
+    wifiOff();
   } else {
     Serial.println("Setup: saved");
   }
@@ -2367,8 +2369,7 @@ void drawProvisioningScreen(bool waitingForSubmit) {
   u8g2Fonts.setCursor(12, 162); u8g2Fonts.print("   zip code, then tap Save.");
 
   display.drawLine(8, 176, 192, 176, GxEPD_BLACK);
-  u8g2Fonts.setCursor(12, 192);
-  u8g2Fonts.print(waitingForSubmit ? "Waiting... (times out in 5 min)" : "Done.");
+  printPlainCentered(waitingForSubmit ? "Any button: cancel (closes in 5 min)" : "Done.", 100, 192);
 }
 
 // ============================================================
@@ -2889,8 +2890,9 @@ void activateSettingsRow() {
       char key[8]; snprintf(key, sizeof(key), "scr%d", idx);
       prefs.putBool(key, screenEnabled[idx]);
     } else if (settingsCursor == 11 || settingsCursor == 12) {
-      startProvisioning();
+      bool saved = startProvisioning();
       discardButtonPresses();
+      if (!saved) return;   // cancelled: nothing changed, so nothing to reload
       // This must go through attemptInitialDataFetch(), which waits for a real clock.
       // Fetching with an unset clock loads zmanim for 1970 and, by marking the data
       // as good, switches off the retries that would have fixed it.

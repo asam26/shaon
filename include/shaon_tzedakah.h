@@ -559,7 +559,7 @@ void drawTzedakahSetup(const char* network, const char* password) {
   u8g2Fonts.setCursor(12, 122); u8g2Fonts.print("2. If no page opens, go to:");
   u8g2Fonts.setFont(u8g2_font_helvB12_tf);
   printPlainCentered("192.168.4.1", 100, 140);
-  pageFooter("3. Fill in the form, then tap Save", "times out in 15 minutes");
+  pageFooter("3. Fill in the form, then tap Save", "Any button: cancel (closes in 15 min)");
 }
 
 // After the form: ask Daffy who each tax ID belongs to, and show the answers. A
