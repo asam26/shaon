@@ -19,23 +19,56 @@ Hebrew dates, holidays, the parasha, weather and a digital shiviti on a
 
 ## Screens
 
-Cycle with the bottom two buttons. Any of the first six can be switched off
+Cycle with the bottom two buttons. Any of the first seven can be switched off
 in Settings; Settings itself is always reachable.
 
 1. **Digital Watch Face** — halachic time (Hebrew) or wall-clock time
-   (English), Hebrew date, sun/moon
+   (English), Hebrew date, sun/moon, with בס״ד at the top of the page
 2. **Analog Watch Face** — asymmetric halachic dial (Hebrew) or 24-hour
    wall-clock dial (English)
 3. **Zmanim List** — dawn through nightfall
 4. **Calendar Info** — Omer count, or next holiday and candle lighting
 5. **Torah Quotes** — a quote from the week's parasha, with its reference
 6. **Weather** — current conditions plus a 6-day forecast
-7. **Settings** — language, units, GRA/MGA, screen toggles, WiFi/zip setup,
-   power off
+7. **Tzedakah** — two teachings on giving, and a quick, guarded way to give
+8. **Settings** — language, units, GRA/MGA, screen toggles, WiFi/zip setup,
+   Tzedakah setup, power off
+
+### Tzedakah
+
+Hold **top-right for 1 second** on this page to give: choose a charity, choose
+an amount in steps of $10 (the smallest gift Daffy accepts), enter the PIN, then
+hold top-right for 2 seconds to confirm. Doing nothing for a minute at any step
+before that cancels.
+
+Gifts go through [Daffy](https://www.daffy.org), a US donor-advised fund. You
+put money into your fund on their site, and the watch gives from it. Everyone
+uses their own account; none of its details are in this code.
+
+**Setup:** create an API key in your Daffy settings, then Settings → *Tzedakah*
+(hold). The watch opens its own password-protected WiFi network with a form for
+the key, a 6-digit PIN (digits 1–4, one per corner button), a daily limit and up
+to seven charities by tax ID (EIN). It then shows the name behind each number, to
+catch typing mistakes.
+
+**What protects a gift**
+
+- PIN, two-second hold, daily limit across all charities ($20 unless changed), fixed charity list
+- five wrong PINs lock giving for an hour
+- a gift is never re-sent; if Daffy's answer is lost, giving stops until you
+  have checked on their site
+- a thank-you screen that offers to undo it, if Daffy hasn't processed it yet
+- the page rests from candle lighting to havdalah, on Shabbat and Yom Tov
+
+**What doesn't:** the key and PIN sit unencrypted in the watch's memory, so
+someone who takes it apart could read them. As documented, a key can't draw on
+your bank or card, only on what is already in the fund, so keep the fund small,
+and revoke the key in Daffy's settings if the watch is lost.
 
 ### Shiviti mode
 
-Hold **top-right for 4 seconds** from any screen except Settings. Opens a
+Hold **top-right for 4 seconds** from any screen except Tzedakah and
+Settings. Opens a
 digital shiviti, with the 22 Hebrew letters behind it — each showing the
 square letter, its name, and its Paleo-Hebrew form. Paging wraps in both
 directions. Either bottom button dismisses and returns to the screen you
@@ -61,16 +94,16 @@ It still takes a battery reading every half hour, to notice charging.
 
 Positions are physical corners.
 
-**Screens 1–6**
+**Screens 1–7**
 
 | | tap | hold |
 |---|---|---|
 | top-left | refresh | 4s → power off |
-| top-right | toggle Hebrew/English | 4s → shiviti |
+| top-right | toggle Hebrew/English | 4s → shiviti (Tzedakah: 1s → give) |
 | bottom-left | previous screen | — |
 | bottom-right | next screen | — |
 
-**Settings (screen 7)**
+**Settings (screen 8)**
 
 | | tap | hold |
 |---|---|---|
@@ -86,8 +119,8 @@ Positions are physical corners.
 | top-right | next page ▶ |
 | either bottom button | dismiss |
 
-The shiviti gesture is unavailable from Settings, where top-right hold
-means "activate row".
+The shiviti gesture is unavailable from Settings and Tzedakah, where a
+top-right hold means "activate row" and "give".
 
 ---
 
@@ -126,6 +159,7 @@ credentials: they are stored only on the watch.
 |---|---|
 | [Hebcal](https://www.hebcal.com/home/195/jewish-calendar-rest-api) | zmanim, Hebrew dates, holidays, parasha, candle lighting |
 | [Open-Meteo](https://open-meteo.com/) | weather, no API key |
+| [Daffy](https://docs.daffy.org) | giving, with your own key; the only service here that needs one |
 | [zippopotam.us](https://api.zippopotam.us/) | zip → city name |
 | `data/torah_quotes.csv` | quotes and verse references, semicolon-delimited, fetched from this repo |
 
