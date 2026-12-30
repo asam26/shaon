@@ -73,7 +73,7 @@ Each button slides the letters the way its arrow points. Two alike become the
 next letter: two א make ב, two ב make ג. Each step doubles, as in the original
 game, so 2048 is the eleventh letter, **כ**. Hold bottom-left to leave, or
 bottom-right to start over. The game is saved, and closes by itself after two
-minutes.
+minutes. A how-to-play screen comes up before each new game.
 
 **Dreidel.** During the eight days of Hanukkah only, hold **top-right for 1
 second** on the Calendar Info page. You and the watch start with 5 gelt each.

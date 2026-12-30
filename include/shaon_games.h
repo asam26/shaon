@@ -116,7 +116,7 @@ void g48DrawLetter(int level, int cx, int baseline, bool dark = false) {
   u8g2Fonts.setBackgroundColor(GxEPD_WHITE);
 }
 
-void g48DrawBoard(bool playing) {
+void g48DrawBoard() {
   const int X = 20, Y = 18, SIZE = 40;
   u8g2Fonts.setFont(u8g2_font_6x12_tf);
   u8g2Fonts.setCursor(X, 12);
@@ -133,25 +133,22 @@ void g48DrawBoard(bool playing) {
     bool dark = level >= 7;   // zayin and up stand out from the small tiles
     if (dark) display.fillRect(x + 2, y + 2, SIZE - 3, SIZE - 3, GxEPD_BLACK);
     g48DrawLetter(level, x + SIZE / 2, y + 30, dark);
-    if (playing && i == g48Newest) display.fillCircle(x + 5, y + 5, 2, GxEPD_BLACK);
+    if (i == g48Newest) display.fillCircle(x + 5, y + 5, 2, GxEPD_BLACK);
   }
 
-  if (playing) {
-    // An arrow beside each button, showing which way it slides the letters.
-    display.fillTriangle(3, 50, 15, 50, 9, 40, GxEPD_BLACK);         // top-left: up
-    display.fillTriangle(3, 146, 15, 146, 9, 156, GxEPD_BLACK);      // bottom-left: down
-    display.fillTriangle(186, 39, 186, 51, 196, 45, GxEPD_BLACK);    // top-right: right
-    display.fillTriangle(196, 145, 196, 157, 186, 151, GxEPD_BLACK); // bottom-right: left
-  }
+  // An arrow beside each button, showing which way it slides the letters.
+  display.fillTriangle(3, 50, 15, 50, 9, 40, GxEPD_BLACK);         // top-left: up
+  display.fillTriangle(3, 146, 15, 146, 9, 156, GxEPD_BLACK);      // bottom-left: down
+  display.fillTriangle(186, 39, 186, 51, 196, 45, GxEPD_BLACK);    // top-right: right
+  display.fillTriangle(196, 145, 196, 157, 186, 151, GxEPD_BLACK); // bottom-right: left
   u8g2Fonts.setFont(u8g2_font_5x7_tf);
-  printPlainCentered(playing ? "Hold bottom-left: leave, right: new" : "Hold top-right to play", 100, 193);
+  printPlainCentered("Hold bottom-left: leave, right: new", 100, 193);
 }
 
-// The page in the normal screen rotation: the game as it was left.
+// The title page, in the normal screen rotation.
 void draw2048Page() {
   g48Load();
   display.fillScreen(GxEPD_WHITE);
-  if (g48Started()) { g48DrawBoard(false); return; }
   u8g2Fonts.setFont(u8g2_font_helvB18_tf);
   printPlainCentered("2048", 100, 30);
   display.drawLine(8, 40, 192, 40, GxEPD_BLACK);
@@ -164,9 +161,40 @@ void draw2048Page() {
   printPlainCentered("=", 129, 80);
   printBilingualCentered("שתי אותיות זהות", "Two letters alike", 100, 120, frankruhl_hebrew_12, u8g2_font_6x12_tf);
   printBilingualCentered("הופכות לאות הבאה", "become the next letter.", 100, 137, frankruhl_hebrew_12, u8g2_font_6x12_tf);
-  printBilingualCentered("המטרה: כ", "Reach kaf to win.", 100, 160, frankruhl_hebrew_12, u8g2_font_6x12_tf);
+  printBilingualCentered("המטרה: כ", "Reach kaf to win.", 100, 157, frankruhl_hebrew_12, u8g2_font_6x12_tf);
   u8g2Fonts.setFont(u8g2_font_5x7_tf);
-  printPlainCentered("Hold top-right to play", 100, 193);
+  if (g48Started()) {
+    printPlainCentered((String("Saved game ") + String((unsigned long)g48.score) + "   Best " + String((unsigned long)g48.best)).c_str(), 100, 176);
+  }
+  printPlainCentered(g48Started() ? "Hold top-right to continue" : "Hold top-right to play", 100, 193);
+}
+
+// How to play. Shown the first time ever, and before each game started from the
+// title page. Returns false if nobody answers.
+bool g48Help() {
+  showPage([]() {
+    pageTitle("איך משחקים", "HOW TO PLAY");
+    static const char* EN[] = {"A button slides ALL letters", "as far as they can go.", "Two alike that meet become", "the next letter:",
+                               "Every move adds a new letter.", "Full board, no pairs: it's over."};
+    static const char* HE[] = {"כל לחיצה מזיזה", "את כל האותיות", "שתי אותיות זהות שנפגשות", "הופכות לאות הבאה:",
+                               "אחרי כל מהלך נוספת אות", "הלוח מלא: סוף המשחק"};
+    static const int Y[] = {52, 65, 81, 94, 133, 146};
+    for (int i = 0; i < 6; i++) printBilingualCentered(HE[i], EN[i], 100, Y[i], frankruhl_hebrew_12, u8g2_font_6x12_tf);
+    // Laid out left to right in both languages, like the title page.
+    static const char* SUM[] = {"א", "+", "א", "=", "ב"};
+    for (int i = 0; i < 5; i++) {
+      u8g2Fonts.setFont(i % 2 ? u8g2_font_helvB12_tf : frankruhl_hebrew_18);
+      u8g2Fonts.setCursor(56 + i * 22 - u8g2Fonts.getUTF8Width(SUM[i]) / 2, 116);
+      u8g2Fonts.print(SUM[i]);
+    }
+    u8g2Fonts.setFont(u8g2_font_5x7_tf);
+    printPlainCentered("PRESS ANY BUTTON TO START", 100, 161);
+    pageButtons("up", "right", "down", "left");
+  }, true);
+  discardButtonPresses();
+  if (waitForPress(nullptr, 0, G48_IDLE_MS) < 0) return false;
+  prefs.putBool("g48seen", true);
+  return true;
 }
 
 // A full-page question or message with one big letter. True for top-right.
@@ -187,6 +215,7 @@ bool g48Ask(const char* he, const char* en, const char* line, const char* yes, c
 void play2048() {
   g48Load();
   g48Newest = -1;
+  if ((!g48Started() || !prefs.getBool("g48seen", false)) && !g48Help()) return;
   if (!g48Started()) g48NewGame();
   discardButtonPresses();
   bool full = true, leaving = false;
@@ -195,7 +224,7 @@ void play2048() {
   while (!leaving) {
     if (++draws >= G48_FULL_REFRESH_EVERY) full = true;
     if (full) draws = 0;
-    showPage([]() { g48DrawBoard(true); }, full);
+    showPage([]() { g48DrawBoard(); }, full);
     full = false;
 
     // Play every press made during the redraw before drawing again.
@@ -219,7 +248,7 @@ void play2048() {
         break;
       }
       if (!g48CanMove()) {
-        showPage([]() { g48DrawBoard(true); });
+        showPage([]() { g48DrawBoard(); });
         delay(1500);
         bool again = g48Ask("סוף המשחק", "GAME OVER", "No moves left.", "Top-right: new game", "Any other button: leave");
         if (again) g48NewGame();
