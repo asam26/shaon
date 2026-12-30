@@ -19,7 +19,7 @@ Hebrew dates, holidays, the parasha, weather and a digital shiviti on a
 
 ## Screens
 
-Cycle with the bottom two buttons. Any of the first seven can be switched off
+Cycle with the bottom two buttons. Any of the first eight can be switched off
 in Settings; Settings itself is always reachable.
 
 1. **Digital Watch Face** — halachic time (Hebrew) or wall-clock time
@@ -31,7 +31,8 @@ in Settings; Settings itself is always reachable.
 5. **Torah Quotes** — a quote from the week's parasha, with its reference
 6. **Weather** — current conditions plus a 6-day forecast
 7. **Tzedakah** — two teachings on giving, and a quick, guarded way to give
-8. **Settings** — language, units, GRA/MGA, screen toggles, WiFi/zip setup,
+8. **2048** — the sliding game, played with the aleph-bet
+9. **Settings** — language, units, GRA/MGA, screen toggles, WiFi/zip setup,
    Tzedakah setup, power off
 
 ### Tzedakah
@@ -65,11 +66,23 @@ someone who takes it apart could read them. As documented, a key can't draw on
 your bank or card, only on what is already in the fund, so keep the fund small,
 and revoke the key in Daffy's settings if the watch is lost.
 
+### Games
+
+**Aleph-Bet 2048.** Hold **top-right for 1 second** on the 2048 page to play.
+Each button slides the letters the way its arrow points. Two alike become the
+next letter: two א make ב, two ב make ג. Each step doubles, as in the original
+game, so 2048 is the eleventh letter, **כ**. Hold bottom-left to leave, or
+bottom-right to start over. The game is saved, and closes by itself after two
+minutes.
+
+**Dreidel.** During the eight days of Hanukkah only, hold **top-right for 1
+second** on the Calendar Info page. You and the watch start with 5 gelt each.
+To try it at another time of year, set `DREIDEL_ANY_DAY` to `true` in
+`include/shaon_games.h`.
+
 ### Shiviti mode
 
-Hold **top-right for 4 seconds** from any screen except Tzedakah and
-Settings. Opens a
-digital shiviti, with the 22 Hebrew letters behind it — each showing the
+Hold **top-right for 4 seconds** from most screens. Opens a digital shiviti, with the 22 Hebrew letters behind it — each showing the
 square letter, its name, and its Paleo-Hebrew form. Paging wraps in both
 directions. Either bottom button dismisses and returns to the screen you
 were on.
@@ -94,16 +107,16 @@ It still takes a battery reading every half hour, to notice charging.
 
 Positions are physical corners.
 
-**Screens 1–7**
+**Screens 1–8**
 
 | | tap | hold |
 |---|---|---|
 | top-left | refresh | 4s → power off |
-| top-right | toggle Hebrew/English | 4s → shiviti (Tzedakah: 1s → give) |
+| top-right | toggle Hebrew/English | 4s → shiviti (Tzedakah: 1s → give; 2048: 1s → play) |
 | bottom-left | previous screen | — |
 | bottom-right | next screen | — |
 
-**Settings (screen 8)**
+**Settings (screen 9)**
 
 | | tap | hold |
 |---|---|---|
@@ -119,8 +132,8 @@ Positions are physical corners.
 | top-right | next page ▶ |
 | either bottom button | dismiss |
 
-The shiviti gesture is unavailable from Settings and Tzedakah, where a
-top-right hold means "activate row" and "give".
+The shiviti gesture is unavailable from Settings, Tzedakah and 2048 (and from
+Calendar Info during Hanukkah), where a top-right hold has another use.
 
 ---
 
@@ -199,6 +212,8 @@ Things that cost real debugging time and are easy to trip over again.
 - **u8g2's RLE encoder rejects glyphs above ~95px.** Point 68 (94px box) is
   the largest reliable Hebrew size with this subset. The ceiling is not
   monotonic — 69 fails while 70 passes.
+- **`setFont()` turns the text background back on.** `setFontMode(1)` only lasts
+  until the font changes, so white-on-black text needs both colors set.
 - **`drawXBitmap`, not `drawBitmap`,** for XBM data. XBM is LSB-first;
   `drawBitmap` is MSB-first and mirrors every glyph.
 - **`printHebrewCentered`/`printHebrewRight` skip RTL reversal in English

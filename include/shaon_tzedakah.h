@@ -29,9 +29,7 @@
 #define TZ_PIN_LENGTH 6
 #define TZ_MAX_WRONG_PINS 5
 #define TZ_LOCK_SECONDS 3600
-#define TZ_START_HOLD_MS 1000         // top-right, on the page itself
 #define TZ_CONFIRM_HOLD_MS 2000
-#define TZ_IDLE_MS 60000              // no press for this long cancels
 #define TZ_HOST "https://public.daffy.org"
 
 // Mozilla's root certificates, built into the ESP32 SDK.
@@ -183,78 +181,19 @@ bool daffyCancel(long giftId) {
 }
 
 // ---- Drawing ----
-void tzShow(std::function<void()> draw, bool full = false) {
-  if (full) display.setFullWindow();
-  else      display.setPartialWindow(0, 0, display.width(), display.height());
-  display.firstPage();
-  do { display.fillScreen(GxEPD_WHITE); draw(); } while (display.nextPage());
-}
-
-void tzTitle(const char* he, const char* en) {
-  printBilingualCentered(he, en, 100, 24, frankruhl_hebrew_18, u8g2_font_helvB12_tf);
-  display.drawLine(8, 36, 192, 36, GxEPD_BLACK);
-}
-
-// Small print along the bottom: what the buttons do.
-void tzFooter(const char* line1, const char* line2 = "") {
-  display.drawLine(8, 166, 192, 166, GxEPD_BLACK);
-  u8g2Fonts.setFont(u8g2_font_5x7_tf);
-  printPlainCentered(line1, 100, 178);
-  printPlainCentered(line2, 100, 190);
-}
-
-// The same strip when all four buttons do something: each label sits in the
-// corner nearest its button.
-void tzButtons(const char* topLeft, const char* topRight, const char* bottomLeft, const char* bottomRight) {
-  display.drawLine(8, 166, 192, 166, GxEPD_BLACK);
-  u8g2Fonts.setFont(u8g2_font_5x7_tf);
-  auto label = [](const char* where, const char* what, bool right, int y) {
-    String s = String(where) + what;
-    u8g2Fonts.setCursor(right ? 197 - u8g2Fonts.getUTF8Width(s.c_str()) : 3, y);
-    u8g2Fonts.print(s);
-  };
-  label("Top-left: ", topLeft, false, 178);
-  label("Top-right: ", topRight, true, 178);
-  label("Bottom-left: ", bottomLeft, false, 191);
-  label("Bottom-right: ", bottomRight, true, 191);
-}
-
-// Centred, wrapped on spaces, ending in "..." if it needs more than maxLines.
-// Returns the baseline after the last line.
-int tzWrapped(const String& text, int y, int lineHeight, int maxLines) {
-  String rest = text;
-  for (int line = 0; line < maxLines && rest.length(); line++) {
-    int take = rest.length();
-    while (take > 0 && u8g2Fonts.getUTF8Width(rest.substring(0, take).c_str()) > 180) {
-      int space = rest.lastIndexOf(' ', take - 1);
-      take = space > 0 ? space : take - 1;
-    }
-    String part = rest.substring(0, take);
-    rest = rest.substring(take);
-    rest.trim();
-    if (line == maxLines - 1 && rest.length()) {
-      while (part.length() && u8g2Fonts.getUTF8Width((part + "...").c_str()) > 180) part.remove(part.length() - 1);
-      part += "...";
-    }
-    printPlainCentered(part.c_str(), 100, y);
-    y += lineHeight;
-  }
-  return y;
-}
-
 void tzMessage(const char* he, const char* en, const String& text, const char* footer, bool full = false) {
-  tzShow([&]() {
-    tzTitle(he, en);
+  showPage([&]() {
+    pageTitle(he, en);
     u8g2Fonts.setFont(u8g2_font_helvR10_tf);
-    tzWrapped(text, 64, 17, 6);
-    tzFooter(footer);
+    printWrapped(text, 64, 17, 6);
+    pageFooter(footer);
   }, full);
 }
 
 // The page itself, in the normal screen rotation.
 void drawTzedakah(time_t now) {
   display.fillScreen(GxEPD_WHITE);
-  tzTitle("צדקה", "TZEDAKAH");
+  pageTitle("צדקה", "TZEDAKAH");
 
   if (languageEnglish) {
     u8g2Fonts.setFont(u8g2_font_helvB12_tf);
@@ -305,26 +244,12 @@ void drawTzedakah(time_t now) {
 }
 
 // ---- Input ----
-// Waits for the next press. Returns its pin, or -1 if nobody presses anything.
-int tzWaitPress(bool* held = nullptr, uint32_t holdMs = 0, uint32_t timeoutMs = TZ_IDLE_MS) {
-  uint32_t start = millis();
-  while (!buttonPending()) {
-    if (millis() - start >= timeoutMs) return -1;
-    delay(BTN_SAMPLE_MS);
-  }
-  const ButtonPress& p = btnQueue[btnTail % BTN_QUEUE_SIZE];
-  int pin = p.pin;
-  if (held) *held = pressWasHold(p, holdMs);
-  btnTail = btnTail + 1;
-  return pin;
-}
-
 // Leaves a message up until a button is pressed.
 void tzNotice(const char* he, const char* en, const String& text) {
   wifiOff();
   tzMessage(he, en, text, "Any button: close");
   discardButtonPresses();
-  tzWaitPress();
+  waitForPress();
 }
 
 // For the list only: without this, every "American Friends of ..." is cut off
@@ -338,8 +263,8 @@ String tzListName(const String& name) {
 // Shared by the charity and amount steps. Returns false on back or timeout.
 bool tzChoose(int count, int& index, std::function<void()> draw) {
   while (true) {
-    tzShow(draw);
-    int pin = tzWaitPress();
+    showPage(draw);
+    int pin = waitForPress();
     if (pin == BACK_BTN_PIN)      index = (index + count - 1) % count;
     else if (pin == UP_BTN_PIN)   index = (index + 1) % count;
     else                          return pin == DOWN_BTN_PIN;
@@ -350,8 +275,8 @@ bool tzAskPin(String& pin) {
   pin = "";
   discardButtonPresses();
   while ((int)pin.length() < TZ_PIN_LENGTH) {
-    tzShow([&]() {
-      tzTitle("קוד", "PIN");
+    showPage([&]() {
+      pageTitle("קוד", "PIN");
       for (int i = 0; i < TZ_PIN_LENGTH; i++) {
         if (i < (int)pin.length()) display.fillCircle(50 + i * 20, 100, 6, GxEPD_BLACK);
         else                       display.drawCircle(50 + i * 20, 100, 6, GxEPD_BLACK);
@@ -361,11 +286,11 @@ bool tzAskPin(String& pin) {
       u8g2Fonts.setCursor(180, 60);  u8g2Fonts.print("2");
       u8g2Fonts.setCursor(12, 156);  u8g2Fonts.print("3");
       u8g2Fonts.setCursor(180, 156); u8g2Fonts.print("4");
-      tzFooter("Press the corner buttons for 1-4", "To cancel, wait one minute");
+      pageFooter("Press the corner buttons for 1-4", "To cancel, wait one minute");
     });
     // Take everything pressed during the redraw before drawing again.
     do {
-      switch (tzWaitPress()) {
+      switch (waitForPress()) {
         case BACK_BTN_PIN: pin += '1'; break;
         case UP_BTN_PIN:   pin += '2'; break;
         case MENU_BTN_PIN: pin += '3'; break;
@@ -392,7 +317,7 @@ void runTzedakah() {
               "Top-right: HOLD once you've checked");
     discardButtonPresses();
     bool held = false;
-    if (tzWaitPress(&held, TZ_CONFIRM_HOLD_MS) != UP_BTN_PIN || !held) return;
+    if (waitForPress(&held, TZ_CONFIRM_HOLD_MS) != UP_BTN_PIN || !held) return;
     prefs.remove("tzPending");
   }
 
@@ -405,7 +330,7 @@ void runTzedakah() {
   int which = 0, step = 0;
   while (true) {
     if (!tzChoose(list.size(), which, [&]() {
-      tzTitle("למי", "GIVE TO");
+      pageTitle("למי", "GIVE TO");
       for (int i = 0; i < (int)list.size(); i++) {
         int y = 53 + i * 17;
         u8g2Fonts.setFont(i == which ? u8g2_font_helvB10_tf : u8g2_font_helvR10_tf);
@@ -416,16 +341,16 @@ void runTzedakah() {
         u8g2Fonts.setCursor(13, y);
         u8g2Fonts.print(cut ? name + "..." : name);
       }
-      tzButtons("up", "down", "cancel", "next");
+      pageButtons("up", "down", "cancel", "next");
     })) return;
 
     if (tzChoose(choices, step, [&]() {
-      tzTitle("כמה", "HOW MUCH");
+      pageTitle("כמה", "HOW MUCH");
       u8g2Fonts.setFont(u8g2_font_helvB24_tf);
       printPlainCentered((String("$") + (step + 1) * TZ_STEP).c_str(), 100, 88);
       u8g2Fonts.setFont(u8g2_font_helvR10_tf);
-      tzWrapped(list[which].name, 116, 16, 2);
-      tzButtons("less", "more", "back", "next");
+      printWrapped(list[which].name, 116, 16, 2);
+      pageButtons("less", "more", "back", "next");
     })) break;
   }
   const TzCharity to = list[which];
@@ -466,21 +391,21 @@ void runTzedakah() {
   }
   long newestBefore = daffyNewestGift();
 
-  tzShow([&]() {
-    tzTitle("לאשר", "CONFIRM");
+  showPage([&]() {
+    pageTitle("לאשר", "CONFIRM");
     u8g2Fonts.setFont(u8g2_font_helvB24_tf);
     printPlainCentered((String("$") + dollars).c_str(), 100, 76);
     u8g2Fonts.setFont(u8g2_font_helvB10_tf);
-    int y = tzWrapped(to.name, 98, 15, 3);
+    int y = printWrapped(to.name, 98, 15, 3);
     u8g2Fonts.setFont(u8g2_font_5x7_tf);
     printPlainCentered((String("Tax ID ") + to.ein).c_str(), 100, y + 1);
     printPlainCentered((String("Fund balance $") + String(balance, 2)).c_str(), 100, y + 13);
-    tzFooter("Top-right: HOLD 2 seconds to give", "Any other button: cancel");
+    pageFooter("Top-right: HOLD 2 seconds to give", "Any other button: cancel");
   }, true);
   discardButtonPresses();   // only a press made after seeing this counts
   bool held = false;
   time(&now);
-  if (tzWaitPress(&held, TZ_CONFIRM_HOLD_MS) != UP_BTN_PIN || !held) {
+  if (waitForPress(&held, TZ_CONFIRM_HOLD_MS) != UP_BTN_PIN || !held) {
     tzNotice("צדקה", "TZEDAKAH", "Cancelled. Nothing was given.");
     return;
   }
@@ -496,17 +421,17 @@ void runTzedakah() {
   } else if (result == TZ_UNSURE) {
     tzNotice("לבדוק", "PLEASE CHECK", "No answer from Daffy, so the gift may or may not have gone through. Check daffy.org before giving again.");
   } else {
-    tzShow([&]() {
-      tzTitle("תודה", "THANK YOU");
+    showPage([&]() {
+      pageTitle("תודה", "THANK YOU");
       u8g2Fonts.setFont(u8g2_font_helvB24_tf);
       printPlainCentered((String("$") + dollars).c_str(), 100, 80);
       u8g2Fonts.setFont(u8g2_font_helvR10_tf);
-      tzWrapped(to.name, 104, 16, 3);
-      tzFooter(giftId ? "Bottom-left: HOLD 2 seconds to undo" : "Undo at daffy.org", "Any other button: close");
+      printWrapped(to.name, 104, 16, 3);
+      pageFooter(giftId ? "Bottom-left: HOLD 2 seconds to undo" : "Undo at daffy.org", "Any other button: close");
     }, true);
     discardButtonPresses();
     held = false;
-    if (tzWaitPress(&held, TZ_CONFIRM_HOLD_MS) == MENU_BTN_PIN && held && giftId) {
+    if (waitForPress(&held, TZ_CONFIRM_HOLD_MS) == MENU_BTN_PIN && held && giftId) {
       tzMessage("רגע", "ONE MOMENT", "Cancelling the gift...", "please wait");
       if (daffyCancel(giftId)) {
         tzAddToday(now, -dollars);
@@ -621,7 +546,7 @@ void handleTzedakahSave() {
 }
 
 void drawTzedakahSetup(const char* network, const char* password) {
-  tzTitle("צדקה", "TZEDAKAH SETUP");
+  pageTitle("צדקה", "TZEDAKAH SETUP");
   u8g2Fonts.setFont(u8g2_font_5x7_tf);
   u8g2Fonts.setCursor(12, 52); u8g2Fonts.print("1. On your phone, join this WiFi:");
   u8g2Fonts.setFont(u8g2_font_helvB12_tf);
@@ -634,7 +559,7 @@ void drawTzedakahSetup(const char* network, const char* password) {
   u8g2Fonts.setCursor(12, 122); u8g2Fonts.print("2. If no page opens, go to:");
   u8g2Fonts.setFont(u8g2_font_helvB12_tf);
   printPlainCentered("192.168.4.1", 100, 140);
-  tzFooter("3. Fill in the form, then tap Save", "times out in 15 minutes");
+  pageFooter("3. Fill in the form, then tap Save", "times out in 15 minutes");
 }
 
 // After the form: ask Daffy who each tax ID belongs to, and show the answers. A
@@ -660,8 +585,8 @@ void verifyTzedakah() {
     lines[n++] = name.length() ? name : ein + (code == 200 || code == 404 ? ": not found" : ": error " + String(code));
   }
   wifiOff();
-  tzShow([&]() {
-    tzTitle("לבדוק", "ARE THESE RIGHT?");
+  showPage([&]() {
+    pageTitle("לבדוק", "ARE THESE RIGHT?");
     u8g2Fonts.setFont(u8g2_font_helvR08_tf);
     if (!n) printPlainCentered("No charities entered", 100, 90);
     for (int i = 0; i < n; i++) {
@@ -671,8 +596,8 @@ void verifyTzedakah() {
       u8g2Fonts.setCursor(12, 53 + i * 17);
       u8g2Fonts.print(cut ? s + "..." : s);
     }
-    tzFooter("wrong name? run the setup again", "any button: close");
+    pageFooter("wrong name? run the setup again", "any button: close");
   }, true);
   discardButtonPresses();
-  tzWaitPress(nullptr, 0, 3 * TZ_IDLE_MS);
+  waitForPress(nullptr, 0, 3 * PAGE_IDLE_MS);
 }

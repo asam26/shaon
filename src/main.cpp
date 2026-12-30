@@ -63,14 +63,15 @@ static bool clockIsSynced() { time_t t; time(&t); return t >= MIN_PLAUSIBLE_EPOC
 //   MENU_BTN_PIN (7) = bottom-left      BACK_BTN_PIN (6) = top-left
 //   DOWN_BTN_PIN (8) = bottom-right     UP_BTN_PIN   (0) = top-right
 //
-// SCREENS 1-7 (currentScreen 0-6):
+// SCREENS 1-8 (currentScreen 0-7):
 //   bottom-left   tap: previous screen
 //   bottom-right  tap: next screen
 //   top-left      tap: full refresh             hold 4s: power off
 //   top-right     tap: toggle Hebrew/English    hold 4s: open shiviti mode
-//                 (on Tzedakah, top-right hold 1s: give)
+//                 (top-right hold 1s: give on Tzedakah, play on
+//                 2048, and dreidel on Calendar Info during Hanukkah)
 //
-// SETTINGS (currentScreen 7):
+// SETTINGS (currentScreen 8):
 //   bottom-left   tap: previous screen
 //   bottom-right  tap: next screen
 //   top-left      tap: cursor up                hold: activate row
@@ -90,6 +91,7 @@ static bool clockIsSynced() { time_t t; time(&t); return t >= MIN_PLAUSIBLE_EPOC
 // threshold always counts as a tap (see pressWasHold()).
 #define SETTINGS_HOLD_MS 600
 #define SHIVITI_HOLD_MS  4000
+#define PAGE_START_HOLD_MS 1000  // give, or start a game
 #define POWER_OFF_HOLD_MS 4000
 #define POWER_ON_HOLD_MS  2000   // any button, while off
 
@@ -231,14 +233,16 @@ bool waitForButtonsUp() {
 IPAddress SETUP_AP_IP(192, 168, 4, 1);
 
 // ---- Screen navigation ----
-#define NUM_SCREENS 8
+#define NUM_SCREENS 9
+#define SCREEN_CALENDAR 3
 #define SCREEN_TZEDAKAH 6
-#define SCREEN_SETTINGS 7   // always last, and always on
+#define SCREEN_2048 7
+#define SCREEN_SETTINGS 8   // always last, and always on
 RTC_DATA_ATTR int currentScreen = 0;   // survives deep sleep, resets on power loss
 
 // ---- Shiviti mode ----
-// An overlay opened by holding top-right on any screen except Tzedakah
-// and Settings. Page 0 is the shiviti; pages 1..22 are the Hebrew letters,
+// An overlay opened by holding top-right on any screen where that hold has no
+// other use. Page 0 is the shiviti; pages 1..22 are the Hebrew letters,
 // alef..tav. It is not part of the screen rotation: dismissing it returns to
 // screenBeforeShiviti.
 RTC_DATA_ATTR bool shivitiMode = false;
@@ -331,8 +335,8 @@ RTC_DATA_ATTR int forecastWeekday[FORECAST_DAYS]; // 0=Sunday .. 6=Saturday
 RTC_DATA_ATTR bool zmanimMethodMGA = false;   // false = GRA (default), true = MGA
 RTC_DATA_ATTR bool tempFahrenheit = true;     // false = Celsius
 RTC_DATA_ATTR bool languageEnglish = false;   // false = Hebrew/gematria (default), true = English/Arabic numerals
-RTC_DATA_ATTR bool screenEnabled[SCREEN_SETTINGS] = {true, true, true, true, true, true, true};
-RTC_DATA_ATTR int  settingsCursor = 0;        // 0=language, 1=temp unit, 2=GRA/MGA, 3-9=screenEnabled[0..6], 10=WiFi, 11=Zip, 12=Tzedakah, 13=Power Off
+RTC_DATA_ATTR bool screenEnabled[SCREEN_SETTINGS] = {true, true, true, true, true, true, true, true};
+RTC_DATA_ATTR int  settingsCursor = 0;        // 0=language, 1=temp unit, 2=GRA/MGA, 3-10=screenEnabled[0..7], 11=WiFi, 12=Zip, 13=Tzedakah, 14=Power Off
 
 // ---- Battery pins (Watchy v3) ----
 #define BATT_ADC_PIN 9
@@ -2334,7 +2338,7 @@ void drawWeather() {
 // Names for the on/off list in Settings.
 static const char* SCREEN_NAMES[SCREEN_SETTINGS] = {
   "Digital Watch Face", "Analog Watch Face", "Zmanim List",
-  "Calendar Info", "Torah Quotes", "Weather", "Tzedakah"
+  "Calendar Info", "Torah Quotes", "Weather", "Tzedakah", "2048"
 };
 
 static const int SETTINGS_CONTENT_TOP = 36;
@@ -2368,7 +2372,7 @@ void drawProvisioningScreen(bool waitingForSubmit) {
 }
 
 // ============================================================
-// Screen 8 (case 7) — Settings
+// Screen 9 (case 8) — Settings
 // English only, on purpose: no Hebrew font stays legible at the size this many
 // rows need.
 // ============================================================
@@ -2380,7 +2384,7 @@ void drawSettings() {
 
   // rowY[] holds one position per cursor stop; headers and the Last Updated line
   // are not stops.
-  int rowY[14];
+  int rowY[15];
   int headerY[5];
   int simY = 44;
   headerY[0] = simY;            simY += 14; rowY[0] = simY;
@@ -2394,10 +2398,10 @@ void drawSettings() {
   for (int i = 0; i < SCREEN_SETTINGS; i++) { screenRowY[i] = simY; simY += 13; }
   for (int i = 0; i < SCREEN_SETTINGS; i++) rowY[3 + i] = screenRowY[i];
   simY += 12; simY += 12;
-  headerY[4] = simY;            simY += 14; rowY[10] = simY;  // WiFi
-  simY += 13; rowY[11] = simY;                                // Zip
-  simY += 13; rowY[12] = simY;                                // Tzedakah
-  simY += 13; rowY[13] = simY;                                // Power Off
+  headerY[4] = simY;            simY += 14; rowY[11] = simY;  // WiFi
+  simY += 13; rowY[12] = simY;                                // Zip
+  simY += 13; rowY[13] = simY;                                // Tzedakah
+  simY += 13; rowY[14] = simY;                                // Power Off
   simY += 12; int lastUpdatedRowY = simY;
   simY += 12; // room for the section-divider line under Setup
   int totalContentBottom = simY;
@@ -2414,7 +2418,7 @@ void drawSettings() {
   if (maxScroll < 0) maxScroll = 0;
   // Last Updated sits below the last cursor stop, so scroll all the way down
   // there or it could never be seen.
-  if (settingsCursor == 13) {
+  if (settingsCursor == 14) {
     scrollOffset = maxScroll;
   }
   if (scrollOffset > maxScroll) scrollOffset = maxScroll;
@@ -2531,10 +2535,10 @@ void drawSettings() {
     u8g2Fonts.print("SETUP");
   }
 
-  // Row 10: WiFi
-  if (visible(rowY[10])) {
-    y = rowY[10] - scrollOffset;
-    bool wifiSelected = (settingsCursor == 10);
+  // Row 11: WiFi
+  if (visible(rowY[11])) {
+    y = rowY[11] - scrollOffset;
+    bool wifiSelected = (settingsCursor == 11);
     if (wifiSelected) display.drawRect(8, y - 9, 184, 12, GxEPD_BLACK);
     u8g2Fonts.setFont(u8g2_font_5x7_tf);
     u8g2Fonts.setCursor(12, y);
@@ -2552,10 +2556,10 @@ void drawSettings() {
     }
   }
 
-  // Row 11: Zip. Opens the same setup portal as WiFi.
-  if (visible(rowY[11])) {
-    y = rowY[11] - scrollOffset;
-    bool zipSelected = (settingsCursor == 11);
+  // Row 12: Zip. Opens the same setup portal as WiFi.
+  if (visible(rowY[12])) {
+    y = rowY[12] - scrollOffset;
+    bool zipSelected = (settingsCursor == 12);
     if (zipSelected) display.drawRect(8, y - 9, 184, 12, GxEPD_BLACK);
     u8g2Fonts.setFont(u8g2_font_5x7_tf);
     u8g2Fonts.setCursor(12, y);
@@ -2573,10 +2577,10 @@ void drawSettings() {
     }
   }
 
-  // Row 12: Tzedakah. Daffy key, PIN, limit and charities
-  if (visible(rowY[12])) {
-    y = rowY[12] - scrollOffset;
-    bool selected = (settingsCursor == 12);
+  // Row 13: Tzedakah. Daffy key, PIN, limit and charities
+  if (visible(rowY[13])) {
+    y = rowY[13] - scrollOffset;
+    bool selected = (settingsCursor == 13);
     if (selected) display.drawRect(8, y - 9, 184, 12, GxEPD_BLACK);
     u8g2Fonts.setFont(u8g2_font_5x7_tf);
     u8g2Fonts.setCursor(12, y);
@@ -2588,10 +2592,10 @@ void drawSettings() {
     }
   }
 
-  // Row 13: Power Off
-  if (visible(rowY[13])) {
-    y = rowY[13] - scrollOffset;
-    bool selected = (settingsCursor == 13);
+  // Row 14: Power Off
+  if (visible(rowY[14])) {
+    y = rowY[14] - scrollOffset;
+    bool selected = (settingsCursor == 14);
     if (selected) display.drawRect(8, y - 9, 184, 12, GxEPD_BLACK);
     u8g2Fonts.setFont(u8g2_font_5x7_tf);
     u8g2Fonts.setCursor(12, y);
@@ -2737,7 +2741,13 @@ void drawShivitiLetter(int i) {
 // ============================================================
 // Screen 7 (case 6) — Tzedakah
 // ============================================================
+#include "shaon_pages.h"
 #include "shaon_tzedakah.h"
+
+// ============================================================
+// Screen 8 (case 7) — 2048, and the Hanukkah dreidel
+// ============================================================
+#include "shaon_games.h"
 
 // ---- Screen dispatch ----
 void drawCurrentScreen(time_t now, const String& heroTime, int battPct, bool charging) {
@@ -2752,10 +2762,14 @@ void drawCurrentScreen(time_t now, const String& heroTime, int battPct, bool cha
     case 0:  drawScreen1(now, heroTime, battPct, charging); break;
     case 1:  drawHalachicAnalog(now); break;
     case 2:  drawZmanimList(); break;
-    case 3:  drawCalendarInfo(now); break;
+    case SCREEN_CALENDAR:
+      drawCalendarInfo(now);
+      if (isHanukkah()) drawDreidelHint();
+      break;
     case 4:  drawTorahQuotes(now); break;
     case 5:  drawWeather(); break;
     case SCREEN_TZEDAKAH: drawTzedakah(now); break;
+    case SCREEN_2048: draw2048Page(); break;
     case SCREEN_SETTINGS: drawSettings(); break;
     default: drawScreen1(now, heroTime, battPct, charging); break;
   }
@@ -2839,7 +2853,7 @@ void goToSleepUntilNextMinute() {
 
 void activateSettingsRow() {
   Serial.printf("Settings row %d activated\n", settingsCursor);
-    if (settingsCursor >= 10) fullRefreshRequested = true;  // full-screen takeovers
+    if (settingsCursor >= 11) fullRefreshRequested = true;  // full-screen takeovers
     if (settingsCursor == 0) {
       languageEnglish = !languageEnglish;
       prefs.putBool("lang", languageEnglish);
@@ -2854,12 +2868,12 @@ void activateSettingsRow() {
     } else if (settingsCursor == 2) {
       zmanimMethodMGA = !zmanimMethodMGA;
       prefs.putBool("mga", zmanimMethodMGA);
-    } else if (settingsCursor >= 3 && settingsCursor <= 9) {
+    } else if (settingsCursor >= 3 && settingsCursor <= 10) {
       int idx = settingsCursor - 3;
       screenEnabled[idx] = !screenEnabled[idx];
       char key[8]; snprintf(key, sizeof(key), "scr%d", idx);
       prefs.putBool(key, screenEnabled[idx]);
-    } else if (settingsCursor == 10 || settingsCursor == 11) {
+    } else if (settingsCursor == 11 || settingsCursor == 12) {
       startProvisioning();
       discardButtonPresses();
       // This must go through attemptInitialDataFetch(), which waits for a real clock.
@@ -2871,16 +2885,24 @@ void activateSettingsRow() {
       } else {
         Serial.println("Post-provisioning fetch failed -- backoff retry will keep trying");
       }
-    } else if (settingsCursor == 12) {
+    } else if (settingsCursor == 13) {
       if (startProvisioning(true)) verifyTzedakah();
       discardButtonPresses();
-    } else if (settingsCursor == 13) {
+    } else if (settingsCursor == 14) {
       powerOffRequested = true;
     }
 }
 
 // ---- Button actions ----
 // Handles every queued press. Returns whether there were any.
+// What a one-second hold of top-right starts on the current page, if anything.
+void (*pageAction())() {
+  if (currentScreen == SCREEN_TZEDAKAH) return runTzedakah;
+  if (currentScreen == SCREEN_2048) return play2048;
+  if (currentScreen == SCREEN_CALENDAR && isHanukkah()) return playDreidel;
+  return nullptr;
+}
+
 bool handleButtonPresses() {
   bool any = false;
   while (buttonPending() && !powerOffRequested) {
@@ -2919,8 +2941,8 @@ bool handleButtonPresses() {
       if (pressWasHold(p, SETTINGS_HOLD_MS)) {
         activateSettingsRow();
       } else {
-        // 14 cursor stops (0-13); +13 is -1 modulo 14.
-        settingsCursor = (settingsCursor + (p.pin == BACK_BTN_PIN ? 13 : 1)) % 14;
+        // 15 cursor stops (0-14); +14 is -1 modulo 15.
+        settingsCursor = (settingsCursor + (p.pin == BACK_BTN_PIN ? 14 : 1)) % 15;
       }
 
     } else if (p.pin == BACK_BTN_PIN) {
@@ -2929,10 +2951,10 @@ bool handleButtonPresses() {
       if (pressWasHold(p, POWER_OFF_HOLD_MS) && digitalRead(UP_BTN_PIN) == HIGH) powerOffRequested = true;
       else fullRefreshRequested = true;
 
-    } else if (currentScreen == SCREEN_TZEDAKAH && pressWasHold(p, TZ_START_HOLD_MS)) {
-      // Takes the place of the shiviti hold on this page.
+    } else if (pageAction() && pressWasHold(p, PAGE_START_HOLD_MS)) {
+      // Takes the place of the shiviti hold on these pages.
       btnTail = mySlot + 1;   // or the opening press would count as the first one inside
-      runTzedakah();
+      pageAction()();
       discardButtonPresses();
       fullRefreshRequested = true;
 
