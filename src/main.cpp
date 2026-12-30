@@ -623,7 +623,8 @@ bool startProvisioning(bool tzedakah = false) {
   } while (display.nextPage());
 
   unsigned long startMs = millis();
-  const unsigned long PROVISION_TIMEOUT_MS = 5UL * 60UL * 1000UL;
+  // Tzedakah gets longer: it has a key and up to seven tax IDs to enter.
+  const unsigned long PROVISION_TIMEOUT_MS = (tzedakah ? 15UL : 5UL) * 60UL * 1000UL;
   unsigned long lastStatusPrint = 0;
   while (!provisionSubmitted && (millis() - startMs) < PROVISION_TIMEOUT_MS) {
     provisionDns.processNextRequest();

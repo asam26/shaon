@@ -518,6 +518,8 @@ String tzOnlyDigits(const String& s) {
   return out;
 }
 
+// The key and PINs are visible while typing, so they can be checked. Saved ones
+// are never sent back to the form.
 void handleTzedakahRoot() {
   bool again = tzHasLogin();
   String page =
@@ -530,12 +532,12 @@ void handleTzedakahRoot() {
     "</style></head><body><h2>&#1510;&#1491;&#1511;&#1492; Tzedakah</h2>"
     "<form action='/save' method='POST' autocomplete='off'>";
   if (again) page += "<label>Current PIN</label><small>Needed for any change, unless you enter a new key.</small>"
-                     "<input name='old' type='password' inputmode='numeric' maxlength='6'>";
-  page += String("<label>Daffy API key</label><input name='key' type='password' maxlength='200' autocomplete='off'") +
+                     "<input name='old' type='text' autocomplete='off' inputmode='numeric' maxlength='6'>";
+  page += String("<label>Daffy API key</label><input name='key' type='text' autocomplete='off' autocapitalize='none' autocorrect='off' spellcheck='false' maxlength='200'") +
           (again ? " placeholder='Leave blank to keep the saved one'>" : " required>");
   page += String("<label>") + (again ? "New PIN" : "Choose a PIN") + "</label><small>6 digits, only 1-4. Each is a corner button: "
           "1 top-left, 2 top-right, 3 bottom-left, 4 bottom-right.</small>"
-          "<input name='pin' type='password' inputmode='numeric' maxlength='6' pattern='[1-4]{6}'" +
+          "<input name='pin' type='text' autocomplete='off' inputmode='numeric' maxlength='6' pattern='[1-4]{6}'" +
           (again ? " placeholder='Leave blank to keep the saved one'>" : " required>");
   page += String("<label>Daily limit ($)</label><input name='limit' type='number' step='10' min='") + TZ_STEP + "' max='" + TZ_MAX_LIMIT +
           "' value='" + tzLimit() + "'>";
@@ -552,7 +554,7 @@ void handleTzedakahRoot() {
 
 void handleTzedakahSave() {
   auto refuse = [](const char* why) {
-    provisionServer.send(400, "text/html", String("<html><body><h3>Not saved</h3><p>") + why + "</p><a href='/'>Back</a></body></html>");
+    provisionServer.send(400, "text/html", String("<html><body><h3>Not saved</h3><p>") + why + "</p><a href='javascript:history.back()'>Go back and fix it</a></body></html>");
   };
   String key = provisionServer.arg("key"), pin = provisionServer.arg("pin");
   key.trim();
@@ -612,7 +614,7 @@ void drawTzedakahSetup(const char* network, const char* password) {
   u8g2Fonts.setCursor(12, 122); u8g2Fonts.print("2. If no page opens, go to:");
   u8g2Fonts.setFont(u8g2_font_helvB12_tf);
   printPlainCentered("192.168.4.1", 100, 140);
-  tzFooter("3. Fill in the form, then tap Save", "times out in 5 minutes");
+  tzFooter("3. Fill in the form, then tap Save", "times out in 15 minutes");
 }
 
 // After the form: ask Daffy who each tax ID belongs to, and show the answers. A
