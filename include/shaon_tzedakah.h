@@ -203,6 +203,22 @@ void tzFooter(const char* line1, const char* line2 = "") {
   printPlainCentered(line2, 100, 190);
 }
 
+// The same strip when all four buttons do something: each label sits in the
+// corner nearest its button.
+void tzButtons(const char* topLeft, const char* topRight, const char* bottomLeft, const char* bottomRight) {
+  display.drawLine(8, 166, 192, 166, GxEPD_BLACK);
+  u8g2Fonts.setFont(u8g2_font_5x7_tf);
+  auto label = [](const char* where, const char* what, bool right, int y) {
+    String s = String(where) + what;
+    u8g2Fonts.setCursor(right ? 197 - u8g2Fonts.getUTF8Width(s.c_str()) : 3, y);
+    u8g2Fonts.print(s);
+  };
+  label("Top-left: ", topLeft, false, 178);
+  label("Top-right: ", topRight, true, 178);
+  label("Bottom-left: ", bottomLeft, false, 191);
+  label("Bottom-right: ", bottomRight, true, 191);
+}
+
 // Centred, wrapped on spaces, ending in "..." if it needs more than maxLines.
 // Returns the baseline after the last line.
 int tzWrapped(const String& text, int y, int lineHeight, int maxLines) {
@@ -246,19 +262,20 @@ void drawTzedakah(time_t now) {
     printPlainCentered("you shall pursue", 100, 77);
     u8g2Fonts.setFont(u8g2_font_5x7_tf);
     printPlainCentered("Deuteronomy 16:20", 100, 91);
-    u8g2Fonts.setFont(u8g2_font_helvR10_tf);
-    printPlainCentered("Tzedakah weighs as much as", 100, 114);
-    printPlainCentered("all the commandments", 100, 129);
+    u8g2Fonts.setFont(u8g2_font_helvB12_tf);
+    printPlainCentered("Tzedakah saves", 100, 114);
+    printPlainCentered("from death", 100, 131);
     u8g2Fonts.setFont(u8g2_font_5x7_tf);
-    printPlainCentered("Bava Batra 9a", 100, 142);
+    printPlainCentered("Proverbs 10:2", 100, 145);
   } else {
     u8g2Fonts.setFont(frankruhl_hebrew_18);
     printHebrewCentered("צדק צדק תרדף", 100, 64);
     u8g2Fonts.setFont(frankruhl_hebrew_12);
     printHebrewCentered("דברים טז כ", 100, 84);
-    printHebrewCentered("שקולה צדקה", 100, 110);
-    printHebrewCentered("כנגד כל המצות", 100, 126);
-    printHebrewCentered("בבא בתרא ט א", 100, 146);
+    u8g2Fonts.setFont(frankruhl_hebrew_18);
+    printHebrewCentered("וצדקה תציל ממות", 100, 118);
+    u8g2Fonts.setFont(frankruhl_hebrew_12);
+    printHebrewCentered("משלי י ב", 100, 138);
   }
 
   display.drawLine(8, 154, 192, 154, GxEPD_BLACK);
@@ -305,7 +322,7 @@ int tzWaitPress(bool* held = nullptr, uint32_t holdMs = 0, uint32_t timeoutMs = 
 // Leaves a message up until a button is pressed.
 void tzNotice(const char* he, const char* en, const String& text) {
   wifiOff();
-  tzMessage(he, en, text, "any button: close");
+  tzMessage(he, en, text, "Any button: close");
   discardButtonPresses();
   tzWaitPress();
 }
@@ -344,7 +361,7 @@ bool tzAskPin(String& pin) {
       u8g2Fonts.setCursor(180, 60);  u8g2Fonts.print("2");
       u8g2Fonts.setCursor(12, 156);  u8g2Fonts.print("3");
       u8g2Fonts.setCursor(180, 156); u8g2Fonts.print("4");
-      tzFooter("the four corner buttons are 1-4", "wait a minute to cancel");
+      tzFooter("Press the corner buttons for 1-4", "To cancel, wait one minute");
     });
     // Take everything pressed during the redraw before drawing again.
     do {
@@ -372,7 +389,7 @@ void runTzedakah() {
   String pending = prefs.getString("tzPending", "");
   if (pending.length()) {
     tzMessage("לבדוק", "PLEASE CHECK", "Not sure this went through: " + pending + ". Look at daffy.org before giving again.",
-              "hold TOP-RIGHT once you've checked");
+              "Top-right: HOLD once you've checked");
     discardButtonPresses();
     bool held = false;
     if (tzWaitPress(&held, TZ_CONFIRM_HOLD_MS) != UP_BTN_PIN || !held) return;
@@ -399,7 +416,7 @@ void runTzedakah() {
         u8g2Fonts.setCursor(13, y);
         u8g2Fonts.print(cut ? name + "..." : name);
       }
-      tzFooter("TOP: move", "BOTTOM: left cancel, right next");
+      tzButtons("up", "down", "cancel", "next");
     })) return;
 
     if (tzChoose(choices, step, [&]() {
@@ -408,7 +425,7 @@ void runTzedakah() {
       printPlainCentered((String("$") + (step + 1) * TZ_STEP).c_str(), 100, 88);
       u8g2Fonts.setFont(u8g2_font_helvR10_tf);
       tzWrapped(list[which].name, 116, 16, 2);
-      tzFooter("TOP: less / more", "BOTTOM: left back, right next");
+      tzButtons("less", "more", "back", "next");
     })) break;
   }
   const TzCharity to = list[which];
@@ -441,7 +458,10 @@ void runTzedakah() {
   }
   double balance = bal["available_balance"].as<double>();
   if (balance < dollars) {
-    tzNotice("צדקה", "TZEDAKAH", "Your Daffy fund has $" + String(balance, 2) + ". Add to it at daffy.org. Nothing was given.");
+    double coming = bal["pending_deposit_balance"] | 0.0;
+    tzNotice("צדקה", "TZEDAKAH", "Your Daffy fund has $" + String(balance, 2) + " ready to give. " +
+             (coming > 0 ? "$" + String(coming, 2) + " more is on its way." : String("New deposits can take several days to arrive.")) +
+             " Nothing was given.");
     return;
   }
   long newestBefore = daffyNewestGift();
@@ -455,7 +475,7 @@ void runTzedakah() {
     u8g2Fonts.setFont(u8g2_font_5x7_tf);
     printPlainCentered((String("Tax ID ") + to.ein).c_str(), 100, y + 1);
     printPlainCentered((String("Fund balance $") + String(balance, 2)).c_str(), 100, y + 13);
-    tzFooter("HOLD TOP-RIGHT 2 seconds to give", "any other button cancels");
+    tzFooter("Top-right: HOLD 2 seconds to give", "Any other button: cancel");
   }, true);
   discardButtonPresses();   // only a press made after seeing this counts
   bool held = false;
@@ -482,7 +502,7 @@ void runTzedakah() {
       printPlainCentered((String("$") + dollars).c_str(), 100, 80);
       u8g2Fonts.setFont(u8g2_font_helvR10_tf);
       tzWrapped(to.name, 104, 16, 3);
-      tzFooter(giftId ? "HOLD BOTTOM-LEFT 2 seconds to undo" : "Undo at daffy.org", "any other button: close");
+      tzFooter(giftId ? "Bottom-left: HOLD 2 seconds to undo" : "Undo at daffy.org", "Any other button: close");
     }, true);
     discardButtonPresses();
     held = false;
