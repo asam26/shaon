@@ -2382,8 +2382,8 @@ void drawSettings() {
   printPlainCentered("Settings", 100, 22);
   display.drawLine(8, 32, 192, 32, GxEPD_BLACK);
 
-  // rowY[] holds one position per cursor stop; headers and the Last Updated line
-  // are not stops.
+  // rowY[] holds one position per cursor stop; headers and the
+  // Battery and Last Updated lines are not stops.
   int rowY[15];
   int headerY[5];
   int simY = 44;
@@ -2398,7 +2398,8 @@ void drawSettings() {
   for (int i = 0; i < SCREEN_SETTINGS; i++) { screenRowY[i] = simY; simY += 13; }
   for (int i = 0; i < SCREEN_SETTINGS; i++) rowY[3 + i] = screenRowY[i];
   simY += 12; simY += 12;
-  headerY[4] = simY;            simY += 14; rowY[11] = simY;  // WiFi
+  headerY[4] = simY;            simY += 14; int batteryRowY = simY;
+  simY += 13; rowY[11] = simY;                                // WiFi
   simY += 13; rowY[12] = simY;                                // Zip
   simY += 13; rowY[13] = simY;                                // Tzedakah
   simY += 13; rowY[14] = simY;                                // Power Off
@@ -2533,6 +2534,20 @@ void drawSettings() {
     u8g2Fonts.setFont(u8g2_font_5x7_tf);
     u8g2Fonts.setCursor(12, headerY[4] - scrollOffset);
     u8g2Fonts.print("SETUP");
+  }
+
+  // Battery: information only, not a cursor stop. An estimate while plugged in,
+  // see "Battery" above.
+  if (visible(batteryRowY)) {
+    y = batteryRowY - scrollOffset;
+    u8g2Fonts.setFont(u8g2_font_5x7_tf);
+    u8g2Fonts.setCursor(12, y);
+    u8g2Fonts.print(battEstimate < 0 ? String("Battery: --") : String("Battery: ") + String((int)(battEstimate + 0.5f)) + "%");
+    if (battUsb) {
+      const char* state = isCharging() ? "charging" : "full";
+      u8g2Fonts.setCursor(188 - u8g2Fonts.getUTF8Width(state), y);
+      u8g2Fonts.print(state);
+    }
   }
 
   // Row 11: WiFi

@@ -33,7 +33,7 @@ in Settings; Settings itself is always reachable.
 7. **Tzedakah** — two teachings on giving, and a quick, guarded way to give
 8. **2048** — the sliding game, played with the aleph-bet
 9. **Settings** — language, units, GRA/MGA, screen toggles, WiFi/zip setup,
-   Tzedakah setup, power off
+   Tzedakah setup, battery percentage, power off
 
 ### Tzedakah
 
